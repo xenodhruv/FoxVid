@@ -3,9 +3,9 @@
 | Mission | Status | Evidence or acceptance |
 | --- | --- | --- |
 | CPU transport and legacy cleanup | Live verified | Retrieved the transport result. The owner verified that the legacy notebooks were removed. |
-| Single-notebook lifecycle and public package wiring | First creation confirmed | The owner confirmed creation of the managed notebook and submission of version 1. Offline regressions cover authenticated discovery, reuse, and cleanup denials. Live reuse is pending. |
+| Single-notebook lifecycle and public package wiring | Live verified | Reused the managed notebook for CPU preflight version 2, retrieved its report, and verified that Kaggle still returned a distinct status for version 1. |
 | Publish the first compatible public package | Published, owner verified | The owner confirmed signed-out access, Apache-2.0 attribution, and cleanup of the publishing session and token. Local inspection confirmed 19 publication manifest entries and 28,928,887,859 serving bytes. |
-| Verify the mounted public package and promote it | Blocked on v1 failure evidence | Retrieve version 1 logs, diagnose the failure, and run a controlled CPU retest. Require the mounted manifest match, CPU prompt encoding, render model loading, MP4 decoding, and versioned fetch before promotion. |
+| Verify the mounted public package and promote it | Complete | Kaggle's Python failed at `ensurepip` in v1. V2 passed with the isolated worker installed through Kaggle's base pip. All 19 files matched the publication manifest, and the exact handle is in the registry. |
 | Retrieve the first GPU render | Pending | Run one approved small GPU job after onboarding. Retrieve and decode the MP4, then record timings and quota. |
 | TPU and image-to-video | Research | Evaluate after the first GPU proof. Keep experimental hardware and input modes out of ordinary generation until verified. |
 

@@ -16,7 +16,7 @@ Use a dedicated private publishing session, or an approved server-side import. P
 
 Use the Wan-AI Wan 2.1 T2V 1.3B Diffusers release at revision `0fad780a534b6463e45facd96134c9f345acfa5b`. Its card lists Apache-2.0 and the pinned repository shows about 28.9 GB including auxiliary files. Preserve the official formats. The package includes `model_index.json` and the full `scheduler/`, `tokenizer/`, `text_encoder/`, `transformer/`, and `vae/` directories. Exclude demo assets and caches. Include source attribution, the license text, any applicable notices, and the pinned revision. Review component-specific notices and Kaggle's terms before publishing. [Pinned upstream repository](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B-Diffusers/tree/0fad780a534b6463e45facd96134c9f345acfa5b) · [Wan license](https://github.com/Wan-Video/Wan2.1/blob/main/LICENSE.txt) · [Kaggle terms](https://www.kaggle.com/terms)
 
-No compatible native package has been verified. The Kaggle Wan-AI page is a linked Hugging Face listing with no confirmed native versioned handle. The community Wan package previously tested is used as a ComfyUI checkpoint. Neither is registered. [Linked upstream listing](https://www.kaggle.com/refs/hf-model/Wan-AI/Wan2.1-T2V-1.3B-Diffusers/code) · [Community model usage](https://www.kaggle.com/code/pengcanlyu/wan2-1-i2v-comfyui/input)
+FoxVid's independent public redistribution passed mounted CPU verification and is registered at its exact version. The upstream-linked Kaggle page and the community ComfyUI checkpoint are separate packages. [Registered public model](https://www.kaggle.com/models/dhruvxkaggle/foxvid-wan2-1-t2v-1-3b) · [CPU benchmark](BENCHMARKS.md)
 
 ## Publishing routes
 

@@ -18,8 +18,19 @@ NEGATIVE_PROMPT = "blurry, jitter, subtitles, distorted anatomy, unstable backgr
 
 
 def install(*packages):
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir",
+    base_python = os.environ["FOXVID_BASE_PYTHON"]
+    subprocess.run([base_python, "-m", "pip", "--python", sys.executable, "install", "-q", "--no-cache-dir",
                     "--disable-pip-version-check", "--retries", "0", *packages], check=True)
+
+
+def run_in_worker_environment(script):
+    environment = Path("/kaggle/temp/foxvid-venv")
+    environment.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", "--system-site-packages",
+                    str(environment)], check=True)
+    result = subprocess.run([str(environment / "bin/python"), script],
+                            env=dict(os.environ, FOXVID_BASE_PYTHON=sys.executable))
+    return result.returncode
 
 
 def validate_model_layout(root):
@@ -284,11 +295,7 @@ if __name__ == "__main__":
     spec = json.loads(JOB_SPEC_JSON)
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
                       HF_ENABLE_PARALLEL_LOADING="false")
-    if (spec["kind"] == "preflight" or spec.get("adapter") == "wan-diffusers") and not os.environ.get("FOXVID_WORKER_VENV"):
-        environment = Path("/kaggle/temp/foxvid-venv")
-        environment.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(environment)], check=True)
-        result = subprocess.run([str(environment / "bin/python"), __file__],
-                                env=dict(os.environ, FOXVID_WORKER_VENV="1"))
-        sys.exit(result.returncode)
+    needs_environment = spec["kind"] == "preflight" or spec.get("adapter") == "wan-diffusers"
+    if needs_environment and not os.environ.get("FOXVID_BASE_PYTHON"):
+        sys.exit(run_in_worker_environment(__file__))
     main(spec, Path("/kaggle/working"))

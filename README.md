@@ -4,7 +4,7 @@ FoxVid is a headless CLI for running video inference on Kaggle. The Rust executa
 
 ## Current status
 
-CPU transport has passed live testing. The first public model package is published. Its mounted CPU preflight and the first GPU render are pending. TPU and image-to-video are research work. See the [roadmap](docs/ROADMAP.md) for evidence and blockers.
+CPU transport and the mounted preflight of the first public model package have passed live testing. The first GPU render is pending. TPU and image-to-video are research work. See the [roadmap](docs/ROADMAP.md) for evidence and blockers.
 
 ## Setup
 
@@ -20,6 +20,8 @@ $env:FOXVID_OWNER = 'your-kaggle-username'
 
 `doctor` checks quota. FoxVid uses `uvx --with six kaggle` by default. Set `FOXVID_KAGGLE` to an existing Kaggle executable if you have one. Kaggle credentials stay with the official client.
 
+If a Windows workspace sandbox blocks writes to uv's default directories, set `UV_CACHE_DIR` and `UV_TOOL_DIR` to writable directories such as `.uv-cache` and `.uv-tools` inside the workspace. This leaves the Kaggle login in its existing location.
+
 ## Generation
 
 After maintainers onboard a package, users select it by model ID.
@@ -29,7 +31,7 @@ $run = .\target\debug\foxvid.exe generate --model wan-2.1-1.3b --prompt "A cat w
 .\target\debug\foxvid.exe fetch $run.job_id --wait --output garden.mp4
 ```
 
-Today the request returns `model_not_onboarded` before contacting Kaggle. Generation requires an existing pinned public Kaggle package and uses one remote job per render. The GPU runtime limit is ten minutes.
+Generation requires an existing pinned public Kaggle package and uses one remote job per render. The GPU runtime limit is ten minutes. The registered Wan package passed CPU preflight. The GPU path still needs an approved smoke test.
 
 ## Jobs
 

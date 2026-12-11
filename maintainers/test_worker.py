@@ -1,9 +1,26 @@
 from contextlib import nullcontext
+import os
 from pathlib import Path
 import runpy
 import sys
 import unittest
 from unittest.mock import Mock, patch
+
+
+class WorkerEnvironmentTests(unittest.TestCase):
+    def test_remote_environment_skips_ensurepip_and_targets_its_interpreter(self):
+        worker = runpy.run_path(str(Path(__file__).resolve().parents[1] / "worker/run.py"))
+        with patch.object(Path, "mkdir"), patch("subprocess.run") as run:
+            run.return_value.returncode = 17
+            self.assertEqual(worker["run_in_worker_environment"]("worker.py"), 17)
+        self.assertEqual(run.call_args_list[0].args[0][1:5],
+                         ["-m", "venv", "--without-pip", "--system-site-packages"])
+        child = run.call_args_list[1]
+        self.assertEqual(child.kwargs["env"]["FOXVID_BASE_PYTHON"], sys.executable)
+        with patch.dict(os.environ, FOXVID_BASE_PYTHON="base-python"), patch("subprocess.run") as run:
+            worker["install"]("fixture")
+        self.assertEqual(run.call_args.args[0][:6],
+                         ["base-python", "-m", "pip", "--python", sys.executable, "install"])
 
 
 class WanMemoryTests(unittest.TestCase):

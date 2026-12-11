@@ -14,6 +14,8 @@
 3. The worker loads from Kaggle's shared mount with offline model settings. Remote internet access is available for Python dependencies. It writes a single MP4 and timing manifest, or a small CPU preflight report when requested by a maintainer.
 4. `status`, `logs`, and `fetch` use the exact recorded version. Fetch keeps data isolated by job and checks the expected artifact files.
 
+The Wan worker creates a temporary environment with system packages and without `ensurepip`. Kaggle's base pip targets the worker interpreter with `--python`, keeping dependency changes isolated while reusing Kaggle's installed PyTorch. [pip interpreter targeting](https://pip.pypa.io/en/stable/topics/python-option/)
+
 ## CLI and lifecycle contracts
 
 - Operational success returns JSON on stdout. Operational failures return JSON on stderr with an error code and nonzero exit status. Standard CLI parser diagnostics retain their native format. Pending output uses `artifacts_not_ready` and exit code 3.
