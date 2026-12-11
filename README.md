@@ -35,6 +35,8 @@ Today the request returns `model_not_onboarded` before contacting Kaggle. Genera
 
 Keep the same `.foxvid` state directory when using `status`, `logs`, or `fetch` with a job ID. `fetch --wait` polls for up to 20 minutes by default. Submission dry runs use no Kaggle compute. See [Architecture](docs/ARCHITECTURE.md) for error codes, notebook reuse, and cleanup.
 
+Before the first submission, run `foxvid notebook-check`. If both `foxvid` and `foxvid-video` are absent from your Kaggle work, including drafts, pass `--confirm-new-notebook` on that first submission. The check itself never starts compute.
+
 ## Project docs
 
 [Vision](docs/VISION.md) · [Architecture](docs/ARCHITECTURE.md) · [Decisions](docs/DECISIONS.md) · [Models and publishing](docs/MODELS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Roadmap](docs/ROADMAP.md)

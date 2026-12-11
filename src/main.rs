@@ -8,7 +8,7 @@ use std::{
 };
 
 mod lifecycle;
-use lifecycle::{JobError, cleanup, fetch, read_job, status, submit};
+use lifecycle::{JobError, cleanup, fetch, notebook_check, read_job, status, submit};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MODEL: &str = include_str!("../models/wan-2.1-1.3b.json");
@@ -19,6 +19,9 @@ const WORKER: &str = include_str!("../worker/run.py");
 struct Cli {
     #[arg(long, global = true, env = "FOXVID_OWNER")]
     owner: Option<String>,
+    /// Authorize first creation after checking Kaggle for both managed notebook names and drafts.
+    #[arg(long, global = true)]
+    confirm_new_notebook: bool,
     #[arg(
         long,
         global = true,
@@ -34,6 +37,8 @@ struct Cli {
 enum Action {
     /// Read your accelerator quota without starting compute.
     Doctor,
+    /// Verify notebook discovery and account access without submitting a job.
+    NotebookCheck,
     /// List model capabilities and verification status.
     Models,
     /// Submit a private CPU transport test. No model weights are needed.
@@ -186,12 +191,14 @@ fn run(cli: Cli) -> Result<Value> {
     let state = &cli.state_dir;
     let result = match cli.action {
         Action::Doctor => json!({"provider": "kaggle", "quota": kaggle(&["quota"])?}),
+        Action::NotebookCheck => notebook_check(state, cli.owner.as_deref())?,
         Action::Models => json!({"models": [registry]}),
         Action::Smoke { dry_run } => submit(
             state,
             cli.owner,
             json!({"kind": "smoke", "device": "cpu"}),
             dry_run,
+            cli.confirm_new_notebook,
         )?,
         Action::Preflight {
             model,
@@ -211,6 +218,7 @@ fn run(cli: Cli) -> Result<Value> {
                     "upstream_revision": profile["revision"],
                 }),
                 dry_run,
+                cli.confirm_new_notebook,
             )?
         }
         Action::Generate {
@@ -251,6 +259,7 @@ fn run(cli: Cli) -> Result<Value> {
                     "upstream_revision": profile["revision"],
                 }),
                 dry_run,
+                cli.confirm_new_notebook,
             )?
         }
         Action::Status { job } => status(state, &read_job(state, &job)?, false)?,

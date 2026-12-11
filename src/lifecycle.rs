@@ -2,6 +2,7 @@ use crate::{Result, WORKER, kaggle, slug};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -171,27 +172,60 @@ struct RemoteNotebook {
     source: String,
 }
 
-fn not_found(error: &dyn std::error::Error) -> bool {
+fn http_status(error: &dyn std::error::Error) -> Option<u16> {
     let message = error.to_string();
-    message.contains("404 Client Error")
-        || message.contains("404 Not Found")
-        || message.lines().any(|line| line.trim() == "404")
+    for (status, reason) in [
+        (401, "Unauthorized"),
+        (403, "Forbidden"),
+        (404, "Not Found"),
+    ] {
+        if message.contains(&format!("{status} Client Error"))
+            || message.contains(&format!("{status} {reason}"))
+            || message
+                .lines()
+                .any(|line| line.trim() == status.to_string())
+        {
+            return Some(status);
+        }
+    }
+    if message.contains("Permission 'kernels.get' was denied") {
+        return Some(403);
+    }
+    (message.contains("Authentication required to call the Kaggle API")
+        || message.contains("Invalid credentials!"))
+    .then_some(401)
 }
 
-fn forbidden(error: &dyn std::error::Error) -> bool {
-    let message = error.to_string();
-    message.contains("403 Client Error")
-        || message.contains("403 Forbidden")
-        || message.lines().any(|line| line.trim() == "403")
+fn provider_error(
+    error: Box<dyn std::error::Error>,
+    operation: &str,
+) -> Box<dyn std::error::Error> {
+    match http_status(error.as_ref()) {
+        Some(401) => JobError::boxed(
+            "kaggle_authentication_required",
+            "Kaggle authentication failed. Run `uvx --with six kaggle auth login` and retry.",
+            json!({"operation": operation, "http_status": 401}),
+        ),
+        Some(403) => JobError::boxed(
+            "kaggle_access_denied",
+            "Kaggle denied this operation. Check the signed-in account and its permissions.",
+            json!({"operation": operation, "http_status": 403}),
+        ),
+        _ => error,
+    }
 }
 
-fn pull(state: &Path, owner: &str, kernel: &str) -> Result<Option<RemoteNotebook>> {
+enum NotebookRead {
+    Found(RemoteNotebook),
+    Unavailable(u16),
+}
+
+fn pull(state: &Path, owner: &str, kernel: &str) -> Result<NotebookRead> {
     let scratch = Scratch::new(state, owner)?;
     if let Err(error) = kaggle(&["kernels", "pull", kernel, "-p", path_str(&scratch.0)?, "-m"]) {
-        return if not_found(error.as_ref()) {
-            Ok(None)
-        } else {
-            Err(error)
+        return match http_status(error.as_ref()) {
+            Some(status @ (403 | 404)) => Ok(NotebookRead::Unavailable(status)),
+            _ => Err(provider_error(error, "pull_notebook")),
         };
     }
     let metadata: Value =
@@ -213,7 +247,111 @@ fn pull(state: &Path, owner: &str, kernel: &str) -> Result<Option<RemoteNotebook
         })
         .ok_or("Invalid Kaggle code filename")?;
     let source = fs::read_to_string(scratch.0.join(name))?;
-    Ok(Some(RemoteNotebook { id, source }))
+    Ok(NotebookRead::Found(RemoteNotebook { id, source }))
+}
+
+fn pull_version(state: &Path, owner: &str, reference: &str) -> Result<Option<RemoteNotebook>> {
+    match pull(state, owner, reference)? {
+        NotebookRead::Found(remote) => Ok(Some(remote)),
+        NotebookRead::Unavailable(404) => Ok(None),
+        NotebookRead::Unavailable(status) => Err(JobError::boxed(
+            "notebook_version_unverified",
+            "Kaggle denied the exact version lookup. Check the version in Kaggle before retrying or cleaning up.",
+            json!({"reference": reference, "http_status": status}),
+        )),
+    }
+}
+
+fn require_authenticated_owner(owner: &str) -> Result<()> {
+    let config = kaggle(&["config", "view"])
+        .map_err(|error| provider_error(error, "check_authenticated_owner"))?;
+    let field = |name: &str| {
+        config.lines().find_map(|line| {
+            let (key, value) = line.trim().strip_prefix("- ")?.split_once(':')?;
+            (key == name).then(|| value.trim())
+        })
+    };
+    if !matches!(
+        field("auth_method"),
+        Some("OAUTH" | "ACCESS_TOKEN" | "LEGACY_API_KEY")
+    ) {
+        return Err(JobError::boxed(
+            "kaggle_identity_unverified",
+            "Kaggle did not report an authenticated identity. Use the current Kaggle CLI and check `kaggle config view`.",
+            json!({"expected_owner": owner}),
+        ));
+    }
+    if field("username") != Some(owner) {
+        return Err(JobError::boxed(
+            "kaggle_owner_mismatch",
+            "The authenticated Kaggle account does not match --owner. Check `kaggle config view`.",
+            json!({"expected_owner": owner}),
+        ));
+    }
+    Ok(())
+}
+
+// Kaggle prints the cursor before the projected JSON. A successful empty page
+// is the literal "Not found". Missing or malformed page data is inconclusive.
+fn owned_notebooks(owner: &str) -> Result<HashSet<String>> {
+    let mut found = HashSet::new();
+    let mut cursors = HashSet::new();
+    let mut cursor = None::<String>;
+    let incomplete = || {
+        JobError::boxed(
+            "notebook_listing_incomplete",
+            "Kaggle's notebook inventory could not be fully read. Update the Kaggle CLI and inspect Your Work before retrying.",
+            json!({"owner": owner}),
+        )
+    };
+    loop {
+        let mut args = vec![
+            "kernels",
+            "list",
+            "--mine",
+            "--page-size",
+            "100",
+            "--sort-by",
+            "dateCreated",
+            "--format",
+            "json(ref)",
+        ];
+        if let Some(token) = &cursor {
+            args.extend(["--page-token", token]);
+        }
+        let output =
+            kaggle(&args).map_err(|error| provider_error(error, "list_owned_notebooks"))?;
+        let (token, body) = if let Some(token_and_body) = output.strip_prefix("Next Page Token = ")
+        {
+            let (token, body) = token_and_body.split_once('\n').ok_or_else(&incomplete)?;
+            let token = token.trim();
+            if token.is_empty() || !cursors.insert(token.to_string()) || cursors.len() > 1000 {
+                return Err(incomplete());
+            }
+            (Some(token.to_string()), body.trim())
+        } else {
+            (None, output.as_str())
+        };
+        let rows: Vec<Value> = if body == "Not found" {
+            Vec::new()
+        } else {
+            serde_json::from_str(body).map_err(|_| incomplete())?
+        };
+        if token.is_none() && cursor.is_none() && rows.len() >= 100 {
+            return Err(incomplete());
+        }
+        for row in rows {
+            let reference = row["ref"].as_str().ok_or_else(&incomplete)?;
+            let (account, name) = reference.split_once('/').ok_or_else(&incomplete)?;
+            if account != owner || !slug(name) || !found.insert(reference.to_owned()) {
+                return Err(incomplete());
+            }
+        }
+        cursor = token;
+        if cursor.is_none() {
+            return Ok(found);
+        }
+    }
 }
 
 fn path_str(path: &Path) -> Result<&str> {
@@ -285,7 +423,7 @@ fn recover(state: &Path, job: &Job) -> Result<u32> {
     let abandoned = read_intent(&job.dir(state).join("abandoned-intent"))?;
     if let Some(version) = pending.or(abandoned) {
         let reference = format!("{}/{version}", job.kernel);
-        if let Some(remote) = pull(state, job.owner(), &reference)?
+        if let Some(remote) = pull_version(state, job.owner(), &reference)?
             && same_source(state, job, &remote)?
         {
             save_submission(
@@ -334,7 +472,8 @@ impl RunStatus {
 }
 
 fn remote_status(kernel: &str) -> Result<RunStatus> {
-    let output = kaggle(&["kernels", "status", kernel])?;
+    let output = kaggle(&["kernels", "status", kernel])
+        .map_err(|error| provider_error(error, "read_notebook_status"))?;
     let prefix = format!("{kernel} has status \"");
     let status = output
         .lines()
@@ -373,29 +512,88 @@ fn ensure_idle(job: &Job, kernel: &str) -> Result<RunStatus> {
 }
 
 fn discover(state: &Path, owner: &str, kernel: &str) -> Result<(Option<u64>, u32)> {
-    let Some(remote) = pull(state, owner, kernel)? else {
-        if pull(state, owner, &format!("{owner}/{PREVIOUS_NOTEBOOK}"))?.is_some() {
-            return Err("An earlier foxvid-video notebook still exists. Preserve its needed outputs and resolve it in Kaggle before creating foxvid.".into());
+    require_authenticated_owner(owner)?;
+    let remote = match pull(state, owner, kernel)? {
+        NotebookRead::Found(remote) => remote,
+        NotebookRead::Unavailable(status) => {
+            let notebooks = owned_notebooks(owner)?;
+            if notebooks.contains(kernel) {
+                return Err(JobError::boxed(
+                    "notebook_access_denied",
+                    "The exact notebook is listed, but Kaggle would not return its source. Inspect it in Kaggle before retrying.",
+                    json!({"kernel": kernel, "http_status": status}),
+                ));
+            }
+            let previous = format!("{owner}/{PREVIOUS_NOTEBOOK}");
+            if notebooks.contains(&previous)
+                || matches!(pull(state, owner, &previous)?, NotebookRead::Found(_))
+            {
+                return Err(JobError::boxed(
+                    "previous_notebook_exists",
+                    "An earlier foxvid-video notebook still exists. Preserve its needed outputs and resolve it in Kaggle before creating foxvid.",
+                    json!({"kernel": previous}),
+                ));
+            }
+            for job in jobs(state)?.into_iter().filter(|job| job.kernel == kernel) {
+                if read_submission(state, &job)?.is_some() {
+                    return Err(JobError::boxed(
+                        "notebook_history_unavailable",
+                        "FoxVid recorded versions for this slug but could not find the notebook. Inspect or restore it before reusing the slug.",
+                        json!({"kernel": kernel}),
+                    ));
+                }
+            }
+            return Ok((None, 1));
         }
-        return Ok((None, 1));
+    };
+    let unverified = || {
+        JobError::boxed(
+            "notebook_ownership_unverified",
+            "The notebook does not match a job in this FoxVid state directory. Inspect it in Kaggle before retrying.",
+            json!({"kernel": kernel}),
+        )
     };
     let id = remote
         .source
         .lines()
         .next()
         .and_then(|line| line.strip_prefix(MARKER))
-        .ok_or("The existing foxvid notebook is not managed by this FoxVid state directory")?;
-    let job = read_job(state, id)?;
+        .ok_or_else(&unverified)?;
+    let job = read_job(state, id).map_err(|_| unverified())?;
     if job.kernel != kernel || !same_source(state, &job, &remote)? {
-        return Err("The existing notebook was changed outside this FoxVid state directory".into());
+        return Err(unverified());
     }
     let version = recover(state, &job)?;
     ensure_idle(&job, kernel)?;
     let next = version.checked_add(1).ok_or("Kaggle version overflow")?;
-    if pull(state, owner, &format!("{kernel}/{next}"))?.is_some() {
-        return Err("Kaggle has a newer version than FoxVid recorded. Inspect the notebook before submitting.".into());
-    }
     Ok((Some(remote.id), next))
+}
+
+fn reconcile_pending(state: &Path, owner: &str) -> Result<()> {
+    for previous in jobs(state)?
+        .into_iter()
+        .filter(|job| job.owner() == owner && !job.legacy())
+    {
+        if intent(state, &previous)?.is_some() && read_submission(state, &previous)?.is_none() {
+            recover(state, &previous)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn notebook_check(state: &Path, owner: Option<&str>) -> Result<Value> {
+    let owner = owner
+        .filter(|value| slug(value))
+        .ok_or("Set --owner or FOXVID_OWNER to your Kaggle username")?;
+    let kernel = format!("{owner}/{NOTEBOOK}");
+    let _lock = owner_lock(state, owner)?;
+    reconcile_pending(state, owner)?;
+    let (id, _) = discover(state, owner, &kernel)?;
+    Ok(match id {
+        Some(_) => json!({"kernel": kernel, "status": "ready_to_reuse"}),
+        None => json!({"kernel": kernel, "status": "not_listed",
+                       "next": "Check Kaggle Your Work for foxvid and foxvid-video, including drafts. Use --confirm-new-notebook only if both are absent."}),
+    })
 }
 
 pub(crate) fn submit(
@@ -403,6 +601,7 @@ pub(crate) fn submit(
     owner: Option<String>,
     mut spec: Value,
     dry_run: bool,
+    confirm_new: bool,
 ) -> Result<Value> {
     let owner = owner
         .filter(|value| slug(value))
@@ -429,17 +628,16 @@ pub(crate) fn submit(
     }
 
     let _lock = owner_lock(state, &owner)?;
-    for previous in jobs(state)?
-        .into_iter()
-        .filter(|job| job.owner() == owner && !job.legacy())
-    {
-        if intent(state, &previous)?.is_some() && read_submission(state, &previous)?.is_none() {
-            recover(state, &previous)?;
-        }
-    }
+    reconcile_pending(state, &owner)?;
     let (notebook_id, expected_version) = discover(state, &owner, &kernel)?;
     if let Some(id) = notebook_id {
         metadata["id_no"] = json!(id);
+    } else if !confirm_new {
+        return Err(JobError::boxed(
+            "notebook_creation_confirmation_required",
+            "Neither managed slug is listed. Check Kaggle Your Work for foxvid and foxvid-video, including drafts, then pass --confirm-new-notebook if both are absent.",
+            json!({"kernel": kernel}),
+        ));
     }
     let job = Job {
         kernel,
@@ -632,15 +830,28 @@ pub(crate) fn cleanup(
     let version = if let Some(version) = read_submission(state, job)? {
         version
     } else if let Some(expected) = intent(state, job)? {
+        require_authenticated_owner(job.owner())?;
         let reference = format!("{}/{expected}", job.kernel);
-        if pull(state, job.owner(), &reference)?.is_some() {
-            let version = recover(state, job)?;
-            return Ok(
-                json!({"job_id": job.job_id, "status": "submission_recovered", "version": version}),
-            );
-        }
-        if pull(state, job.owner(), &job.kernel)?.is_some() {
-            ensure_idle(job, &job.kernel)?;
+        match pull(state, job.owner(), &reference)? {
+            NotebookRead::Found(_) => {
+                let version = recover(state, job)?;
+                return Ok(json!({"job_id": job.job_id, "status": "submission_recovered", "version": version}));
+            }
+            NotebookRead::Unavailable(status) => match pull(state, job.owner(), &job.kernel)? {
+                NotebookRead::Found(_) if status == 404 => {
+                    ensure_idle(job, &job.kernel)?;
+                }
+                NotebookRead::Found(_) => return Err(job.error("notebook_version_unverified",
+                    "Kaggle returned the notebook but denied the expected version. Inspect it before abandoning the submission.",
+                    json!({"reference": reference, "http_status": status}))),
+                NotebookRead::Unavailable(_) => {
+                    if owned_notebooks(job.owner())?.contains(&job.kernel) {
+                        return Err(job.error("notebook_access_denied",
+                            "The notebook is listed but could not be read. Inspect it before abandoning the submission.",
+                            json!({"reference": reference, "http_status": status})));
+                    }
+                }
+            },
         }
         if confirm {
             // Keep any audit data. Only the unresolved submission guard is retired.
@@ -673,10 +884,18 @@ pub(crate) fn cleanup(
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    require_authenticated_owner(job.owner())?;
     let remote = match pull(state, job.owner(), &job.kernel) {
-        Ok(Some(remote)) => remote,
-        Ok(None) => return Ok(absent("provider_404")),
-        Err(error) if forbidden(error.as_ref()) => {
+        Ok(NotebookRead::Found(remote)) => remote,
+        Ok(NotebookRead::Unavailable(status)) => {
+            if owned_notebooks(job.owner())?.contains(&job.kernel) {
+                return Err(job.error("notebook_access_denied",
+                    "The legacy notebook is listed but could not be read. Check permissions and inspect it in Kaggle.",
+                    json!({"version": version, "http_status": status})));
+            }
+            if status == 404 {
+                return Ok(absent("provider_404"));
+            }
             if acknowledge_absent {
                 write_synced(&absence, "user_confirmed")?;
                 return Ok(absent("user_confirmed"));
@@ -696,7 +915,7 @@ pub(crate) fn cleanup(
     }
     let next = version.checked_add(1).ok_or("Kaggle version overflow")?;
     if !same_source(state, job, &remote)?
-        || pull(state, job.owner(), &format!("{}/{next}", job.kernel))?.is_some()
+        || pull_version(state, job.owner(), &format!("{}/{next}", job.kernel))?.is_some()
     {
         return Err(job.error(
             "notebook_ownership_unverified",

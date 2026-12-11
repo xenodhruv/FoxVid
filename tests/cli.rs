@@ -1,5 +1,6 @@
 use serde_json::Value;
 use std::{
+    fs,
     path::{Path, PathBuf},
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
@@ -63,4 +64,162 @@ fn unknown_model_is_a_structured_local_error() {
     assert_eq!(error["code"], "unknown_model");
     assert_eq!(error["details"]["model"], "unknown-fixture");
     assert!(!state.exists());
+}
+
+struct KaggleFixture(PathBuf);
+
+impl KaggleFixture {
+    fn new() -> Self {
+        let fixture = Self(state_path());
+        fs::create_dir(&fixture.0).unwrap();
+        fs::create_dir(fixture.0.join("remote")).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kaggle.rs");
+        let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg("--edition=2024")
+            .arg(source)
+            .arg("-o")
+            .arg(fixture.provider())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fixture
+    }
+
+    fn provider(&self) -> PathBuf {
+        self.0
+            .join(format!("mock-kaggle{}", std::env::consts::EXE_SUFFIX))
+    }
+
+    fn call(&self, mode: &str, args: &[&str], success: bool) -> Value {
+        let output = cli(&self.0.join(mode))
+            .args(args)
+            .env("FOXVID_KAGGLE", self.provider())
+            .env("FOXVID_FIXTURE_MODE", mode)
+            .env("FOXVID_FIXTURE_REMOTE", self.0.join("remote"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(if success {
+            &output.stdout
+        } else {
+            &output.stderr
+        })
+        .unwrap()
+    }
+}
+
+impl Drop for KaggleFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn first_creation_uses_owner_inventory_and_requires_draft_confirmation() {
+    let fixture = KaggleFixture::new();
+    let mode = "absent";
+    assert_eq!(
+        fixture.call(mode, &["notebook-check"], true)["status"],
+        "not_listed"
+    );
+    assert_eq!(
+        fixture.call(mode, &["smoke"], false)["code"],
+        "notebook_creation_confirmation_required"
+    );
+    assert!(!fixture.0.join("remote/run.py").exists());
+    assert_eq!(
+        fixture.call(mode, &["smoke", "--confirm-new-notebook"], true)["version"],
+        1
+    );
+    // Kaggle denies all version-qualified pulls in this fixture. Reuse relies
+    // on the positively identified latest source and numeric notebook ID.
+    assert_eq!(fixture.call(mode, &["smoke"], true)["version"], 2);
+    fs::remove_file(fixture.0.join("remote/run.py")).unwrap();
+    assert_eq!(
+        fixture.call(mode, &["smoke", "--confirm-new-notebook"], false)["code"],
+        "notebook_history_unavailable"
+    );
+}
+
+#[test]
+fn forbidden_reads_block_when_inventory_or_account_evidence_is_missing() {
+    let fixture = KaggleFixture::new();
+    for (mode, code) in [
+        ("exact_match", "notebook_access_denied"),
+        ("prior_match", "previous_notebook_exists"),
+        ("bad_pagination", "notebook_listing_incomplete"),
+        ("list_denied", "kaggle_access_denied"),
+        ("unauthenticated", "kaggle_authentication_required"),
+        ("wrong_owner", "kaggle_owner_mismatch"),
+    ] {
+        let result = fixture.call(mode, &["smoke", "--confirm-new-notebook"], false);
+        assert_eq!(result["code"], code, "{mode}");
+    }
+    assert!(!fixture.0.join("remote/run.py").exists());
+}
+
+#[test]
+fn interrupted_submission_cannot_be_abandoned_after_a_denied_version_read() {
+    let fixture = KaggleFixture::new();
+    let mode = "interrupted";
+    let result = fixture.call(mode, &["smoke", "--confirm-new-notebook"], false);
+    assert_eq!(result["code"], "submission_unconfirmed");
+    let job = result["details"]["job_id"].as_str().unwrap();
+    assert_eq!(
+        fixture.call(mode, &["status", job], false)["code"],
+        "notebook_version_unverified"
+    );
+    assert_eq!(
+        fixture.call(mode, &["cleanup", job, "--confirm"], false)["code"],
+        "notebook_version_unverified"
+    );
+    assert!(fixture.0.join(mode).join(job).join("intent").is_file());
+}
+
+#[test]
+fn legacy_cleanup_cannot_record_a_listed_notebook_as_absent() {
+    let fixture = KaggleFixture::new();
+    let id = "foxvid-video-123456-1";
+    let manifest = serde_json::json!({
+        "job_id": id, "kernel": format!("fixture-owner/{id}"), "kind": "smoke", "spec": {}
+    });
+    for mode in ["legacy_listed", "legacy_absent"] {
+        let dir = fixture.0.join(mode).join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("job.json"), manifest.to_string()).unwrap();
+        fs::write(
+            dir.join("submitted"),
+            "Kernel version 1 successfully pushed.",
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        fixture.call(
+            "legacy_listed",
+            &["cleanup", id, "--acknowledge-absent"],
+            false
+        )["code"],
+        "notebook_access_denied"
+    );
+    assert_eq!(
+        fixture.call("legacy_absent", &["cleanup", id], false)["code"],
+        "notebook_absence_unverified"
+    );
+    assert_eq!(
+        fixture.call(
+            "legacy_absent",
+            &["cleanup", id, "--acknowledge-absent"],
+            true
+        )["evidence"],
+        "user_confirmed"
+    );
 }
