@@ -4,7 +4,7 @@ FoxVid is a headless CLI for running video inference on Kaggle. The Rust executa
 
 ## Current status
 
-Kaggle CPU transport and deletion of a legacy smoke notebook have passed live tests. The earlier model preflight failed on an undeclared model attachment. The public-package flow has passed offline checks. A compatible native public package, its CPU preflight, and the first GPU render are still pending. TPU and image-to-video are research work.
+CPU transport has passed live testing. A compatible public model and the first GPU render are pending. TPU and image-to-video are research work. See the [roadmap](docs/ROADMAP.md) for evidence and blockers.
 
 ## Setup
 
@@ -29,18 +29,14 @@ $run = .\target\debug\foxvid.exe generate --model wan-2.1-1.3b --prompt "A cat w
 .\target\debug\foxvid.exe fetch $run.job_id --wait --output garden.mp4
 ```
 
-Today the GPU request returns `model_not_onboarded` before contacting Kaggle. An unsupported device is rejected locally too. Once registered, the pinned package goes into `model_sources` at submission. The worker requires the shared Kaggle model mount and loads it with offline model settings. Internet access is used for remote Python dependencies. Generation never downloads upstream weights or uses private bundles. Each run has a ten-minute limit and requests one render.
+Today the request returns `model_not_onboarded` before contacting Kaggle. Generation requires an existing pinned public Kaggle package and uses one remote job per render. The GPU runtime limit is ten minutes.
 
-[Maintainer onboarding and first publication plan](docs/model-onboarding.md)
+## Jobs
 
-## Jobs and cleanup
+Keep the same `.foxvid` state directory when using `status`, `logs`, or `fetch` with a job ID. `fetch --wait` polls for up to 20 minutes by default. Submission dry runs use no Kaggle compute. See [Architecture](docs/ARCHITECTURE.md) for error codes, notebook reuse, and cleanup.
 
-FoxVid manages one private notebook, `<owner>/foxvid`. Each local job ID records a Kaggle version. Use the same `.foxvid` directory for all clients managing that account. FoxVid locks across discovery and submission, refuses overlapping runs, and can reconcile an interrupted push with `status <job-id>`. Avoid editing the managed notebook from another client. Kaggle's CLI exposes no conditional version update.
+## Project docs
 
-`status`, `logs`, and `fetch` use the recorded version. `fetch --wait` polls for up to 20 minutes. Set `--timeout-seconds` to change this limit. Pending jobs return `artifacts_not_ready` with exit code 3. Commands emit JSON and submission dry runs use no Kaggle compute.
-
-Kaggle stores outputs by version while it retains them. Its CLI deletes whole notebooks, so FoxVid preserves the managed notebook history. Fetch important outputs promptly. `cleanup <legacy-job-id>` previews legacy removal. It checks ownership, terminal status, and whether output is still needed. Use `--confirm` after review. Legacy bundles also require `--discard-bundle`.
-
-A recorded deletion or a Kaggle 404 reports `already_absent`. Kaggle 403 can also mean an access problem, so FoxVid reports `notebook_absence_unverified`. After checking deletion in the owner's browser, use `cleanup <legacy-job-id> --acknowledge-absent` to record it locally. This sends no deletion request.
+[Vision](docs/VISION.md) · [Architecture](docs/ARCHITECTURE.md) · [Decisions](docs/DECISIONS.md) · [Models and publishing](docs/MODELS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Roadmap](docs/ROADMAP.md)
 
 [Kaggle kernel CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels.md) · [Kaggle notebooks](https://www.kaggle.com/docs/notebooks)

@@ -1,0 +1,11 @@
+# Decisions
+
+| Decision | Reason and trade-off |
+| --- | --- |
+| Use a thin Rust CLI with the official Kaggle client and a remote Python worker. | Provider auth and ML dependencies have their own lifecycles. This avoids a local ML stack and a long-lived service, while making the CLI dependent on supported Kaggle client behavior. |
+| Reuse a single private notebook and track explicit Kaggle versions. | Timestamp-based notebooks clutter the account and make recovery harder. Reuse trades parallel submissions for a predictable footprint and imposes a shared-state requirement. Version-level output deletion is unavailable through the current CLI. |
+| Serve pinned native public Kaggle Models. | Public mounts avoid repeated upstream transfers and per-user private bundles. Direct upstream downloads during inference and private-bundle fallback were removed. Maintainers must onboard and verify compatible packages before users can render. |
+| Gate each model and hardware pair in the registry. | A working CPU load does not establish accelerator compatibility. GPU and TPU can share weights where formats and operators allow it, with separate adapters and independent evidence. |
+| Keep publication out of the inference CLI. | Public visibility, redistribution terms, and write credentials need review. A separate remote CPU publishing session avoids sending weights or publisher credentials through ordinary generation. |
+
+See [Architecture](ARCHITECTURE.md) for runtime behavior and [Models](MODELS.md) for the publication workflow.

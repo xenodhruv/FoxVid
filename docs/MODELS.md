@@ -1,6 +1,16 @@
-# Public model onboarding
+# Models
 
-Onboard each package version once. Ordinary users select a model ID. Registry promotion requires a pinned public Kaggle handle, verified file integrity and licence, and a successful CPU report.
+## Registry and adapter contract
+
+The bundled JSON in `models/` identifies each model and its task, licence, and adapter profiles. A runnable profile declares the adapter, accelerator preset, upstream source and revision, and an exact public `kaggle_model` handle in the form `owner/model/framework/variation/version`. A null handle blocks generation. The current CLI bundles one model registry entry.
+
+An adapter consumes a mounted package in its expected layout. Wan Diffusers validates pipeline configuration, model dimensions, shard indexes and safetensor metadata before loading with `local_files_only`. CPU onboarding hashes the serving files and records the versions of key dependencies. Promotion requires a successful CPU report, an independently verified upstream file inventory, and permission to redistribute every included component. Ordinary users select the registered model ID.
+
+## Remote publishing policy
+
+Weights must travel directly from the upstream host to a remote Kaggle CPU publishing environment and then to public Kaggle Models. An officially supported server-side import is also acceptable. All heavyweight downloads, validation, packaging, conversion and uploading occur remotely. The laptop only handles source, metadata and small reports.
+
+Use a dedicated private publishing session, or an approved server-side import. Publishing credentials must enter the session through Kaggle Secrets or the remote runtime's secret manager. Keep credentials out of notebook source and saved state, logs, command arguments, and the staged model directory. Inference jobs never receive publisher credentials.
 
 ## First package candidate
 
@@ -14,7 +24,7 @@ No compatible native package has been verified. The Kaggle Wan-AI page is a link
 | --- | --- |
 | Model UI, Link | Kaggle documents creating a model from a remote URL, GitHub, or a Cloud Storage bucket. Use a signed-in account with permission to publish the model. Preservation of the nested Hugging Face tree and support for all large file redirects remain unverified. |
 | Model UI, Notebook output | The uploader has a Notebook output option. It requires access to the saved output and destination. The upstream tree is around 28.9 GB and Kaggle documents up to 20 GB of notebook output. Full-checkpoint staging should use session scratch disk. |
-| KaggleHub, remote CPU | `model_upload` reads a directory on the machine running Python and streams its files to Kaggle before creating a variation or version. It takes an unversioned model handle. The runtime needs outbound access, scratch storage, and a Kaggle API token authorized for that namespace. In an interactive Kaggle notebook, use a Kaggle Secret via `UserSecretsClient().get_secret(...)` and set `KAGGLE_API_TOKEN` in process. On another remote CPU host, inject it through that host's secret manager. This repository has not tested account-specific upload privileges or scheduled notebook secret delivery. |
+| KaggleHub, Kaggle CPU | `model_upload` reads a directory on the machine running Python and streams its files to Kaggle before creating a variation or version. It takes an unversioned model handle. The runtime needs outbound access, scratch storage, and a Kaggle API token authorized for that namespace. In an interactive Kaggle notebook, use a Kaggle Secret via `UserSecretsClient().get_secret(...)` and set `KAGGLE_API_TOKEN` in process. This repository has not tested account-specific upload privileges or scheduled notebook secret delivery. |
 
 [Kaggle model docs](https://www.kaggle.com/docs/models) · [Model import badge](https://www.kaggle.com/progression/badges) · [Model uploader screens](https://static1.squarespace.com/static/5c736666e5ceec0ea04a4f48/t/69ef433e236f0579504639dab31af40ea061/1777287998722/The%2BKaggle%2BBook%2B-%2BBojan.pdf) · [Notebook output limits](https://www.kaggle.com/docs/notebooks) · [KaggleHub auth and uploading](https://github.com/Kaggle/kagglehub) · [Kaggle notebook secrets](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels.md)
 
