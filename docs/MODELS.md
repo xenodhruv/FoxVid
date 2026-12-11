@@ -30,12 +30,44 @@ No compatible native package has been verified. The Kaggle Wan-AI page is a link
 
 Kaggle announces a 200 GB public upload limit and a separate 200 GB private-model allowance. KaggleHub creates a missing model container as private, so pre-create the public destination and verify its visibility before transferring weights. Check account private-model usage before and after publication if the account displays it. No live quota comparison has been run. [Kaggle announcement](https://www.kaggle.com/product-announcements/512322) · [KaggleHub creation source](https://github.com/Kaggle/kagglehub/blob/main/src/kagglehub/models_helpers.py)
 
-## Proposed publication, pending approval
+## First publication
 
-1. Agree on the namespace and slug `<owner>/wan2-1-t2v-1-3b-diffusers/pytorch/official`. Check publisher access and the licence and notices. Use Kaggle's model UI or `kaggle models create -p <metadata-dir>` with `model-metadata.json` containing `ownerSlug`, `slug`, `title`, `description` and `isPrivate: false`. Verify that the destination is public before staging weights. Stop if it requires a private weight upload first. [Kaggle model CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/models.md)
-2. In an internet-enabled remote CPU session with enough scratch disk, fetch official serving files once from the pinned revision. Verify sizes and SHA-256. Use pinned upstream LFS SHA-256 for large files and pinned Git blobs for small files. Preserve the directory layout and record checksums. Keep all weights outside saved notebook outputs and leave credentials and caches out of the upload directory.
-3. In that session, call `kagglehub.model_upload(handle, staged_directory, license_name="Apache 2.0")` with the four-part handle. After processing, verify visibility from a signed-out browser, inspect the file inventory and licence/card, and record the five-part versioned handle. Leave the dedicated publication runtime out of the generation notebook lifecycle.
-4. Submit one CPU-only `foxvid preflight --model wan-2.1-1.3b --weights <versioned-handle>`. Fetch its small report and compare every serving-file digest against the verified source inventory. The report checks adapter layout, loading, dependencies, and a local MP4 encode/decode. Its expected upstream revision is a claim until the hashes match. Only then write the verified handle to `profiles.gpu.kaggle_model` and seek approval for the first GPU proof.
+The approved first variation is `<owner>/foxvid-wan2-1-t2v-1-3b/pytorch/diffusers`. The title and card must identify FoxVid as an independent redistribution. The upstream Wan release and Google's UMT5-XXL component are both marked Apache-2.0. Preserve notices, the licence, and the source attribution. [Official Wan model](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B-Diffusers) · [Google UMT5-XXL](https://huggingface.co/google/umt5-xxl)
+
+Create a metadata-only public container with a signed-in owner using Kaggle's model UI or `uvx --with six kaggle models create -p <metadata-dir>`. Set `ownerSlug`, `slug`, `title`, `description`, and `isPrivate: false` in `model-metadata.json`. Verify that the destination is visible in a signed-out browser before any weight transfer. If visibility cannot be confirmed, stop. Capture the account's private-model usage if it is displayed. [Kaggle model CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/models.md)
+
+To create the container from PowerShell, set `FOXVID_OWNER` to the approved Kaggle owner. Use an existing Kaggle CLI login or run `uvx --with six kaggle auth login` once. This command sends metadata only.
+
+```powershell
+$metadataDir = Join-Path ([IO.Path]::GetTempPath()) ('foxvid-model-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $metadataDir | Out-Null
+$metadata = @{
+    ownerSlug = $env:FOXVID_OWNER
+    slug = 'foxvid-wan2-1-t2v-1-3b'
+    title = 'Wan 2.1 T2V 1.3B Diffusers - FoxVid redistribution'
+    description = 'Original model by Wan-AI (Alibaba Wan Team). This is an independent FoxVid redistribution of the upstream Apache-2.0 checkpoint, revision 0fad780a534b6463e45facd96134c9f345acfa5b. Source: https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B-Diffusers'
+    isPrivate = $false
+} | ConvertTo-Json
+$metadataFile = Join-Path $metadataDir 'model-metadata.json'
+[IO.File]::WriteAllText($metadataFile, $metadata)
+uvx --with six kaggle models create -p $metadataDir
+Remove-Item -LiteralPath $metadataFile
+Remove-Item -LiteralPath $metadataDir
+```
+
+Open a single temporary private interactive Kaggle notebook with **Accelerator set to None** and Internet enabled. Generate an API token in Kaggle account Settings and attach it only to this notebook as the Kaggle Secret `FOXVID_PUBLISH_TOKEN`. Fetch the small [maintainer script](../maintainers/publish_wan.py) into `/kaggle/temp/publish_wan.py` from a reviewed GitHub commit. In that notebook:
+
+```python
+!python /kaggle/temp/publish_wan.py check --owner <owner>
+# After the public check passes and existing_version is null:
+!python /kaggle/temp/publish_wan.py publish --owner <owner> --public-confirmed
+```
+
+`check` reads the exact Kaggle destination and upstream metadata. The publisher rejects a missing or private destination and a pre-existing variation. It verifies original Git/LFS fingerprints, saves SHA-256 for each serving file, and calls KaggleHub with `license_name="Apache 2.0"`. It deletes its temporary weights and cache at exit. Upload acknowledgment does not establish processing completion. If the upload fails or is interrupted, inspect the variation before any repeat.
+
+After processing, check the exact five-part version handle, file inventory, licence and signed-out accessibility. Download only the small `foxvid-publication.json` from notebook output. Stop the CPU session, detach and revoke the temporary token, and remove the disposable notebook after retaining the report.
+
+Submit `foxvid preflight --model wan-2.1-1.3b --weights <versioned-handle>` and fetch the completed report. Compare it with the retained publication manifest using `python maintainers/publish_wan.py compare <manifest> <preflight.json>`. This comparison reads two JSON files only. Promote `profiles.gpu.kaggle_model` only after the host and CPU checks pass. GPU and TPU stay idle during publication and CPU verification.
 
 ## Accelerator compatibility
 
