@@ -33,17 +33,35 @@ class WanMemoryTests(unittest.TestCase):
         transformers = Mock()
         diffusers = Mock()
         positive, negative = Mock(), Mock()
-        diffusers.WanPipeline.return_value.encode_prompt.return_value = (positive, negative)
+        for embedding in (positive, negative):
+            embedding.to.return_value.shape = (1, 512, 4096)
+        encoder = transformers.UMT5EncoderModel.from_pretrained.return_value
+
+        def reference_encode(*_args, **_kwargs):
+            for _ in range(2):
+                encoder.register_forward_pre_hook.call_args.args[0](encoder, ())
+                encoder.register_forward_hook.call_args.args[0](encoder, (), None)
+            return positive, negative
+
+        diffusers.WanPipeline.return_value.encode_prompt.side_effect = reference_encode
         root = Path("managed-mount")
 
         with patch.dict(sys.modules, torch=torch, transformers=transformers, diffusers=diffusers):
-            embeddings = worker["encode_wan_prompts"](root, "Rain", torch.float16)
+            embeddings, timings = worker["encode_wan_prompts"](root, "Rain", torch.float16)
             worker["load_wan_renderer"](root, torch.float16)
 
         transformers.UMT5EncoderModel.from_pretrained.assert_called_once_with(
             root / "text_encoder", dtype="bf16", use_safetensors=True, local_files_only=True,
         )
         self.assertEqual(embeddings, (positive.to.return_value, negative.to.return_value))
+        self.assertEqual(diffusers.WanPipeline.return_value.encode_prompt.call_args.kwargs,
+                         {"negative_prompt": worker["NEGATIVE_PROMPT"], "device": "cpu",
+                          "max_sequence_length": 512})
+        self.assertGreaterEqual(timings["cpu_text_encoder_loading_seconds"], 0)
+        self.assertGreaterEqual(timings["cpu_text_encoder_forward_seconds"], 0)
+        diffusers.UniPCMultistepScheduler.from_pretrained.assert_called_once_with(
+            root / "scheduler", local_files_only=True,
+        )
         positive.to.assert_called_once_with(dtype="fp16")
         negative.to.assert_called_once_with(dtype="fp16")
         self.assertEqual(diffusers.WanPipeline.call_args_list[0].kwargs["vae"], None)

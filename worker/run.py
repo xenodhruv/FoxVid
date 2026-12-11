@@ -3,6 +3,7 @@
 import hashlib
 from importlib.metadata import version
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -14,7 +15,13 @@ GPU_PACKAGES = (
     "huggingface-hub>=0.34,<1", "Pillow>=10,<13", "sentencepiece", "ftfy", "imageio-ffmpeg",
 )
 MODEL_COMPONENTS = ("scheduler", "tokenizer", "text_encoder", "transformer", "vae")
-NEGATIVE_PROMPT = "blurry, jitter, subtitles, distorted anatomy, unstable background"
+NEGATIVE_PROMPT = (
+    "Bright tones, overexposed, static, blurred details, subtitles, style, works, paintings, images, "
+    "static, overall gray, worst quality, low quality, JPEG compression residue, ugly, incomplete, "
+    "extra fingers, poorly drawn hands, poorly drawn faces, deformed, disfigured, misshapen limbs, "
+    "fused fingers, still picture, messy background, three legs, many people in the background, walking backwards"
+)
+WAN_TEXT_LENGTH = 512
 
 
 def install(*packages):
@@ -72,22 +79,39 @@ def validate_model(root):
 def encode_wan_prompts(root, prompt, precision):
     import torch
     from diffusers import WanPipeline
-    from transformers import AutoTokenizer, UMT5EncoderModel
+    from transformers import T5TokenizerFast, UMT5EncoderModel
 
-    tokenizer = AutoTokenizer.from_pretrained(root / "tokenizer", local_files_only=True)
+    tokenizer = T5TokenizerFast.from_pretrained(root / "tokenizer", local_files_only=True)
     # UMT5 stays on CPU and keeps BF16's wider exponent range. Only its embeddings
     # survive this stage, so the encoder never shares memory with the render models.
+    start = time.perf_counter()
     encoder = UMT5EncoderModel.from_pretrained(
         root / "text_encoder", dtype=torch.bfloat16, use_safetensors=True, local_files_only=True,
     )
+    load_seconds = time.perf_counter() - start
+    print(f"CPU encoder loaded in {load_seconds:.1f}s", flush=True)
+    forwards = []
+
+    def start_forward(_encoder, _args):
+        forwards.append(time.perf_counter())
+
+    def finish_forward(_encoder, _args, _output):
+        forwards[-1] = time.perf_counter() - forwards[-1]
+
+    encoder.register_forward_pre_hook(start_forward)
+    encoder.register_forward_hook(finish_forward)
     text_pipeline = WanPipeline(tokenizer=tokenizer, text_encoder=encoder, vae=None, scheduler=None)
     with torch.inference_mode():
         embeddings = text_pipeline.encode_prompt(prompt, negative_prompt=NEGATIVE_PROMPT,
-                                                 device=torch.device("cpu"))
+                                                 device=torch.device("cpu"),
+                                                 max_sequence_length=WAN_TEXT_LENGTH)
         embeddings = tuple(tensor.to(dtype=precision) for tensor in embeddings)
+        if len(forwards) != 2 or any(tensor.shape != (1, WAN_TEXT_LENGTH, 4096) for tensor in embeddings):
+            raise RuntimeError("Wan reference conditioning did not return the expected embedding pair")
         if not all(torch.isfinite(tensor).all().item() for tensor in embeddings):
             raise RuntimeError("Wan prompt encoding produced non-finite embeddings at render precision")
-    return embeddings
+    return embeddings, {"cpu_text_encoder_loading_seconds": load_seconds,
+                        "cpu_text_encoder_forward_seconds": sum(forwards)}
 
 
 def load_wan_renderer(root, precision):
@@ -102,8 +126,7 @@ def load_wan_renderer(root, precision):
         root / "transformer", torch_dtype=precision, low_cpu_mem_usage=True,
         use_safetensors=True, local_files_only=True,
     )
-    config = UniPCMultistepScheduler.load_config(root / "scheduler", local_files_only=True)
-    scheduler = UniPCMultistepScheduler.from_config(config, flow_shift=8.0)
+    scheduler = UniPCMultistepScheduler.from_pretrained(root / "scheduler", local_files_only=True)
     return WanPipeline(tokenizer=None, text_encoder=None, vae=vae, transformer=transformer,
                        scheduler=scheduler)
 
@@ -112,6 +135,28 @@ def peak_host_rss_bytes():
     from resource import RUSAGE_SELF, getrusage
 
     return getrusage(RUSAGE_SELF).ru_maxrss * 1024
+
+
+def verify_efficient_attention(device, dtype, spec):
+    import torch
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    from torch.nn.functional import scaled_dot_product_attention
+
+    tokens = (spec["width"] // 16) * (spec["height"] // 16) * ((spec["frames"] - 1) // 4 + 1)
+    started = time.perf_counter()
+    # Check both Wan attention shapes on the allocated device before loading weights.
+    # A single explicitly enabled backend prevents a dense fallback.
+    with torch.inference_mode(), sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+        query = torch.zeros((1, 12, tokens, 128), device=device, dtype=dtype)
+        key = torch.zeros_like(query)
+        value = torch.zeros_like(query)
+        scaled_dot_product_attention(query, key, value)
+        context = torch.zeros((1, 12, WAN_TEXT_LENGTH, 128), device=device, dtype=dtype)
+        scaled_dot_product_attention(query, context, context)
+        torch.cuda.synchronize(device)
+    elapsed = time.perf_counter() - started
+    print(f"Verified EFFICIENT_ATTENTION at {tokens} video tokens in {elapsed:.2f}s", flush=True)
+    return tokens, elapsed
 
 
 def verify_mp4(path, expected_frames):
@@ -218,6 +263,10 @@ def render_gpu(spec, output):
     properties = torch.cuda.get_device_properties(device)
     print(f"Using {properties.name} on {device}", flush=True)
     torch.cuda.reset_peak_memory_stats(device)
+    precision = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
+    if precision == torch.float16:
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+    video_tokens, attention_seconds = verify_efficient_attention(device, precision, spec)
     root = attached_model(spec["weights"])
     validate_model_layout(root)
     resolved = time.perf_counter()
@@ -227,22 +276,34 @@ def render_gpu(spec, output):
 
     validate_model(root)
     validated = time.perf_counter()
-    precision = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
-    prompt_embeds, negative_prompt_embeds = (tensor.to(device) for tensor in
-                                             encode_wan_prompts(root, spec["prompt"], precision))
+    embeddings, encoder_timings = encode_wan_prompts(root, spec["prompt"], precision)
+    prompt_embeds, negative_prompt_embeds = (tensor.to(device) for tensor in embeddings)
     encoded = time.perf_counter()
     print(f"CPU prompt encoding finished in {encoded - validated:.1f}s", flush=True)
     pipe = load_wan_renderer(root, precision)
+    if not pipe.scheduler.config.use_flow_sigmas or pipe.scheduler.config.flow_shift != spec["flow_shift"]:
+        raise RuntimeError("Wan scheduler does not match the pinned flow schedule")
+    pipe.transformer.set_attention_backend("_native_efficient")
     pipe.enable_model_cpu_offload(gpu_id=0)
     pipe.vae.enable_tiling()
     loaded = time.perf_counter()
     print(f"Render models loaded in {loaded - encoded:.1f}s ({precision})", flush=True)
     steps_completed = 0
     denoised = None
+    latent_diagnostics = []
 
     def record_step(_pipeline, _step, _timestep, tensors):
         nonlocal steps_completed, denoised
         steps_completed += 1
+        if steps_completed in (1, (spec["steps"] + 1) // 2, spec["steps"]):
+            latents = tensors["latents"]
+            low, high = (bound.item() for bound in torch.aminmax(latents))
+            if latents.dtype != torch.float32 or not (math.isfinite(low) and math.isfinite(high)):
+                raise RuntimeError(f"Invalid Wan latents at denoising step {steps_completed}: "
+                                   f"{latents.dtype}, range [{low}, {high}]")
+            sample = {"step": steps_completed, "dtype": str(latents.dtype), "min": low, "max": high}
+            latent_diagnostics.append(sample)
+            print(f"Wan latent check {json.dumps(sample)}", flush=True)
         if steps_completed == spec["steps"]:
             torch.cuda.synchronize(device)
             denoised = time.perf_counter()
@@ -253,20 +314,25 @@ def render_gpu(spec, output):
             prompt_embeds=prompt_embeds,
             negative_prompt_embeds=negative_prompt_embeds,
             width=spec["width"], height=spec["height"], num_frames=spec["frames"],
-            num_inference_steps=spec["steps"], guidance_scale=6.0,
+            num_inference_steps=spec["steps"], guidance_scale=spec["guidance"],
             generator=torch.Generator(device=device).manual_seed(spec["seed"]),
-            callback_on_step_end=record_step, callback_on_step_end_tensor_inputs=[],
+            callback_on_step_end=record_step, callback_on_step_end_tensor_inputs=["latents"],
         ).frames[0]
     if steps_completed != spec["steps"] or denoised is None:
         raise RuntimeError(f"Expected {spec['steps']} denoising steps, got {steps_completed}")
     if len(frames) != spec["frames"]:
         raise RuntimeError(f"Expected {spec['frames']} frames, got {len(frames)}")
+    import numpy as np
+
+    if not np.isfinite(frames).all():
+        raise RuntimeError("Wan VAE produced non-finite pixels")
     rendered = time.perf_counter()
     export_to_video(frames, str(output), fps=16)
     exported = time.perf_counter()
     verify_mp4(output, spec["frames"])
-    timings = {"dependencies_seconds": installed - resolved,
-            "mount_resolution_seconds": resolved - started,
+    timings = {**encoder_timings, "dependencies_seconds": installed - resolved,
+            "attention_probe_seconds": attention_seconds,
+            "mount_resolution_seconds": resolved - started - attention_seconds,
             "file_validation_seconds": validated - installed,
             "cpu_prompt_load_and_encode_seconds": encoded - validated,
             "render_model_loading_seconds": loaded - encoded,
@@ -282,6 +348,8 @@ def render_gpu(spec, output):
               "cuda_peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
               "cuda_peak_reserved_bytes": torch.cuda.max_memory_reserved(device)}
     runtime = {"steps_completed": steps_completed, "torch": str(torch.__version__),
+               "attention_backend": "EFFICIENT_ATTENTION", "video_tokens": video_tokens,
+               "prompt_sequence_length": WAN_TEXT_LENGTH, "latent_diagnostics": latent_diagnostics,
                "cuda": torch.version.cuda, "diffusers": version("diffusers"),
                "transformers": version("transformers"), "accelerate": version("accelerate")}
     return timings, memory, runtime

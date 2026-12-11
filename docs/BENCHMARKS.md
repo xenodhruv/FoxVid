@@ -38,6 +38,28 @@ Kaggle status polling observed about nine minutes in the queue and about eight m
 
 ## Reproduce the first proof
 
-Use the PowerShell example in the [README](../README.md) with this implementation and the pinned model from the registry. The prompt was `A cat walking through a garden`, with 256 × 160, 17 frames, 12 steps, seed 42, 16 fps and a 780 s execution cap. The model was loaded entirely from the Kaggle mount.
+The first smoke test used the [original worker and command](https://github.com/xenodhruv/FoxVid/tree/66e289feec9cbf3380782bd744c215feb74fea9f). The prompt was `A cat walking through a garden`, with 256 × 160, 17 frames, 12 steps, seed 42, 16 fps and a 780 s execution cap. The model was loaded entirely from the Kaggle mount.
 
 Record actual devices, dependency versions, and quota snapshots. Worker timings exclude provider queue time and remote virtual-environment bootstrap. Peak host RSS measures the worker process. CUDA peaks report PyTorch allocator bytes on the selected device. Use provider observations for billing and queue time.
+
+## First visually usable T4 clip
+
+Managed notebook version 4 completed on 12 December 2026 (IST). It used the same pinned public Wan 2.1 Diffusers package as version 3. The [README command](../README.md#generation) gives the exact request, with package flow shift 3, guidance 5, 512-token conditioning and seed 42. Local FFmpeg decoded 33 distinct H.264 frames at 832 × 480 and 16 fps (2.0625 s). Visual review showed a recognizable black cat walking toward the camera through grass and flowers, with coherent forward movement and no severe color or geometry artifacts.
+
+| Worker phase | Time |
+| --- | ---: |
+| CUDA initialization and managed mount resolution | 18.46 s |
+| Request-sized attention probe | 2.53 s |
+| Remote dependencies and checkpoint structural validation | 41.43 s |
+| CPU UMT5 weight load | 96.54 s |
+| CPU UMT5 positive and negative forward passes | 221.39 s |
+| Remaining prompt setup, tokenization, casts and checks | 38.04 s |
+| Transformer and VAE loading | 36.00 s |
+| Denoising, including pipeline preparation | 661.77 s |
+| VAE decode and output postprocessing | 124.94 s |
+| MP4 encoding and worker decode check | 1.57 s |
+| **Total worker time** | **1,242.66 s (20 min 43 s)** |
+
+The worker verified PyTorch `EFFICIENT_ATTENTION` for self- and cross-attention with 14,040 video tokens and selected it for the Wan transformer. A dense FP32 self-attention scores tensor alone would be about 8.8 GiB at that shape. All 50 steps ran. The FP32 latent ranges at steps 1, 25 and 50 were respectively [−4.50, 4.85], [−3.79, 3.78] and [−3.83, 4.53]. The FP16 transformer used one of the two T4s, with the same CUDA and Python ML versions as v3. Peak worker RSS was **15.74 GiB**, with **3.34 GiB** CUDA allocated and **3.87 GiB** reserved on the selected device.
+
+The first status check saw `RUNNING` within 28 s of local job creation, which bounds queue and submission time together. FoxVid observed `COMPLETE` within 24 min 34 s of local creation. Counting both cards across that full interval gives an upper bound of about **49.1 device-minutes** for the observed job. The provider execution cap was 25 minutes, or 50 device-minutes across the two cards. Kaggle's displayed GPU quota went from **29.91 h to 29.56 h** remaining, a **0.35 h** charge at its reporting precision. TPU quota stayed unchanged. The managed notebook was ready to reuse afterward.

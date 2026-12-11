@@ -83,6 +83,8 @@ fn generation_dry_run_reports_accelerator_and_execution_limit() {
     assert_eq!(result["timeout_seconds"], 780);
     assert_eq!(result["job_spec"]["accelerator"], "NvidiaTeslaT4");
     assert_eq!(result["job_spec"]["fps"], 16);
+    assert_eq!(result["job_spec"]["flow_shift"], 3.0);
+    assert_eq!(result["job_spec"]["guidance"], 5.0);
     assert_eq!(result["metadata"]["enable_gpu"], true);
     assert_eq!(result["metadata"]["enable_tpu"], false);
     assert!(!state.exists());

@@ -75,7 +75,9 @@ The package contains 28.93 GB of serving files, including a 22.72 GB FP32 text e
 
 The worker loads UMT5 on CPU in BF16 and checks that both prompt embeddings are finite at render precision. The encoder is released before the transformer and VAE are loaded. T4 uses an FP16 transformer because it lacks native BF16. The VAE uses FP32 and tiled decoding. Model CPU offload moves the transformer and VAE onto the selected T4 as needed. Only the small prompt embeddings go to CUDA from the text stage.
 
-The encoder's 16-bit weights are approximately 11.36 GB before temporary shard reads, CPU activations, and runtime overhead. The first 256 × 160 T4 run measured 15.59 GiB peak host RSS and 2.95 GiB peak CUDA reservation. Higher resolutions and longer sequences need separate measurements. [Benchmark](BENCHMARKS.md) · [Kaggle T4 memory](https://www.kaggle.com/product-announcements/735239) · [NVIDIA T4 compute capability](https://developer.nvidia.com/cuda/gpus/legacy) · [Diffusers model CPU offload](https://huggingface.co/docs/diffusers/optimization/memory)
+The worker uses Wan Diffusers' 512-token conditioning, UniPC flow shift 3 from the pinned scheduler, and guidance 5. On T4 it disables reduced-precision FP16 matmul reductions. The request-sized CUDA probe requires PyTorch's efficient attention for Wan's transformer. Denoising checks FP32 latent ranges at the first, middle and final samples.
+
+The encoder's 16-bit weights are approximately 11.36 GB before temporary shard reads, CPU activations, and runtime overhead. The 832 × 480, 33-frame T4 baseline measured 15.74 GiB peak host RSS and 3.87 GiB peak CUDA reservation. Longer sequences need separate measurements. [Benchmark](BENCHMARKS.md) · [Kaggle T4 memory](https://www.kaggle.com/product-announcements/735239) · [NVIDIA T4 compute capability](https://developer.nvidia.com/cuda/gpus/legacy) · [Diffusers model CPU offload](https://huggingface.co/docs/diffusers/optimization/memory)
 
 ## Accelerator compatibility
 

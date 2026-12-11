@@ -263,6 +263,7 @@ fn run(cli: Cli) -> Result<Value> {
                     "kind": "generate", "model": model, "device": device, "prompt": prompt,
                     "width": width, "height": height, "frames": frames, "steps": steps, "seed": seed,
                     "fps": 16, "timeout_seconds": timeout_seconds,
+                    "flow_shift": profile["flow_shift"], "guidance": profile["guidance"],
                     "weights": weights, "accelerator": profile["accelerator"],
                     "adapter": profile["adapter"], "source": profile["source"],
                     "upstream_revision": profile["revision"],

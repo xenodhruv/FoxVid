@@ -8,9 +8,11 @@
       "accelerator": "NvidiaTeslaT4",
       "source": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
       "revision": "0fad780a534b6463e45facd96134c9f345acfa5b",
+      "flow_shift": 3.0,
+      "guidance": 5.0,
       "supported": true,
       "kaggle_model": "dhruvxkaggle/foxvid-wan2-1-t2v-1-3b/pytorch/diffusers/1",
-      "status": "mounted CPU preflight verified; GPU inference unverified"
+      "status": "mounted CPU preflight and 480p T4 visual baseline verified"
     },
     "tpu": {
       "adapter": "wan-vidax",
