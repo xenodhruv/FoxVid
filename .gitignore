@@ -1,0 +1,16 @@
+/target/
+/.foxvid/
+/.cargo-home/
+/.uv-cache/
+/.uv-tools/
+__pycache__/
+/.kaggle/
+kaggle.json
+access_token
+.env
+.env.*
+*.safetensors
+*.pth
+*.whl
+*.mp4
+*.partial
