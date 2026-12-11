@@ -28,6 +28,20 @@ impl std::fmt::Display for JobError {
 
 impl std::error::Error for JobError {}
 
+impl JobError {
+    pub(crate) fn boxed(
+        code: &'static str,
+        message: impl Into<String>,
+        details: Value,
+    ) -> Box<dyn std::error::Error> {
+        Box::new(Self {
+            code,
+            message: message.into(),
+            details,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Job {
     pub(crate) kernel: String,
@@ -162,6 +176,13 @@ fn not_found(error: &dyn std::error::Error) -> bool {
     message.contains("404 Client Error")
         || message.contains("404 Not Found")
         || message.lines().any(|line| line.trim() == "404")
+}
+
+fn forbidden(error: &dyn std::error::Error) -> bool {
+    let message = error.to_string();
+    message.contains("403 Client Error")
+        || message.contains("403 Forbidden")
+        || message.lines().any(|line| line.trim() == "403")
 }
 
 fn pull(state: &Path, owner: &str, kernel: &str) -> Result<Option<RemoteNotebook>> {
@@ -377,24 +398,6 @@ fn discover(state: &Path, owner: &str, kernel: &str) -> Result<(Option<u64>, u32
     Ok((Some(remote.id), next))
 }
 
-pub(crate) fn check_legacy_bundle(state: &Path, job: &Job) -> Result<()> {
-    let live =
-        pull(state, job.owner(), &job.kernel)?.ok_or("Legacy preflight notebook is missing")?;
-    if !same_source(state, job, &live)? || ensure_idle(job, &job.kernel)?.status != "complete" {
-        return Err("The legacy preflight notebook no longer matches the prepared run".into());
-    }
-    let current = read_submission(state, job)?.ok_or("Legacy preflight was never submitted")?;
-    let unexpected = format!(
-        "{}/{}",
-        job.kernel,
-        current.checked_add(1).ok_or("Kaggle version overflow")?
-    );
-    if pull(state, job.owner(), &unexpected)?.is_some() {
-        return Err("Legacy preflight has a newer version. Use a private saved bundle.".into());
-    }
-    Ok(())
-}
-
 pub(crate) fn submit(
     state: &Path,
     owner: Option<String>,
@@ -414,11 +417,10 @@ pub(crate) fn submit(
         "id": kernel, "title": NOTEBOOK, "code_file": "run.py",
         "language": "python", "kernel_type": "script", "is_private": true,
         "enable_gpu": spec["device"] == "gpu", "enable_tpu": spec["device"] == "tpu",
-        "enable_internet": kind == "preflight" || spec["device"] == "tpu"
-            || (kind == "generate" && spec["distribution"] != "private"),
+        "enable_internet": kind != "smoke",
         "model_sources": attachments("weights"),
-        "kernel_sources": attachments("prepared_kernel"),
-        "dataset_sources": attachments("prepared_dataset"),
+        "kernel_sources": [],
+        "dataset_sources": [],
     });
     if dry_run {
         return Ok(
@@ -438,23 +440,6 @@ pub(crate) fn submit(
     let (notebook_id, expected_version) = discover(state, &owner, &kernel)?;
     if let Some(id) = notebook_id {
         metadata["id_no"] = json!(id);
-    }
-    if let Some(prepared) = spec["prepared_job_id"].as_str() {
-        let prepared = read_job(state, prepared)?;
-        if prepared.owner() != owner {
-            return Err("Prepared bundles must belong to the rendering account".into());
-        }
-        if let Some(dataset) = spec["prepared_dataset"].as_str() {
-            verify_dataset_report(state, &owner, dataset, &prepared)?;
-        } else if spec["prepared_kernel"].is_string() {
-            check_legacy_bundle(state, &prepared)?;
-        } else {
-            let version =
-                read_submission(state, &prepared)?.ok_or("Preflight submission is unconfirmed")?;
-            if remote_status(&format!("{}/{version}", prepared.kernel))?.status != "complete" {
-                return Err("The prepared CPU run is no longer marked complete".into());
-            }
-        }
     }
     let job = Job {
         kernel,
@@ -513,28 +498,6 @@ pub(crate) fn submit(
     Ok(
         json!({"job_id": job.job_id, "kernel": job.kernel, "version": version, "status": "submitted", "provider_output": response}),
     )
-}
-
-fn verify_dataset_report(state: &Path, owner: &str, dataset: &str, prepared: &Job) -> Result<()> {
-    let scratch = Scratch::new(state, owner)?;
-    kaggle(&[
-        "datasets",
-        "download",
-        dataset,
-        "-f",
-        "preflight.json",
-        "-p",
-        path_str(&scratch.0)?,
-        "--unzip",
-    ])?;
-    let read_report =
-        |path: &Path| -> Result<Value> { Ok(serde_json::from_slice(&fs::read(path)?)?) };
-    let remote = read_report(&scratch.0.join("preflight.json"))?;
-    let local = read_report(&prepared.dir(state).join("artifacts").join("preflight.json"))?;
-    if remote != local || remote["job_id"] != prepared.job_id {
-        return Err("The attached dataset does not match the fetched preflight report".into());
-    }
-    Ok(())
 }
 
 pub(crate) fn fetch(
@@ -653,9 +616,19 @@ pub(crate) fn cleanup(
     job: &Job,
     confirm: bool,
     discard_bundle: bool,
+    acknowledge_absent: bool,
 ) -> Result<Value> {
     let _lock = owner_lock(state, job.owner())?;
     let dir = job.dir(state);
+    let absence = dir.join("cleanup-absence");
+    let absent = |evidence: &str| {
+        json!({
+            "job_id": job.job_id, "kernel": job.kernel, "status": "already_absent", "evidence": evidence,
+        })
+    };
+    if acknowledge_absent && (!job.legacy() || read_submission(state, job)?.is_none()) {
+        return Err("Absence acknowledgement is only for submitted legacy FoxVid notebooks".into());
+    }
     let version = if let Some(version) = read_submission(state, job)? {
         version
     } else if let Some(expected) = intent(state, job)? {
@@ -695,9 +668,32 @@ pub(crate) fn cleanup(
     if !job.legacy() {
         return Err(job.error("notebook_retained", "Kaggle deletes whole notebooks. The reusable notebook and all its versions are retained.", Value::Null));
     }
-    let Some(remote) = pull(state, job.owner(), &job.kernel)? else {
-        return Ok(json!({"job_id": job.job_id, "kernel": job.kernel, "status": "already_absent"}));
+    match fs::read_to_string(&absence) {
+        Ok(evidence) => return Ok(absent(&evidence)),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let remote = match pull(state, job.owner(), &job.kernel) {
+        Ok(Some(remote)) => remote,
+        Ok(None) => return Ok(absent("provider_404")),
+        Err(error) if forbidden(error.as_ref()) => {
+            if acknowledge_absent {
+                write_synced(&absence, "user_confirmed")?;
+                return Ok(absent("user_confirmed"));
+            }
+            return Err(job.error("notebook_absence_unverified",
+                "Kaggle returned 403. Check which account is signed in and verify the notebook in the browser. If it was deleted, rerun cleanup with --acknowledge-absent.",
+                json!({"version": version, "http_status": 403})));
+        }
+        Err(error) => return Err(error),
     };
+    if acknowledge_absent {
+        return Err(job.error(
+            "notebook_present",
+            "Kaggle still returned the notebook. Nothing was deleted.",
+            Value::Null,
+        ));
+    }
     let next = version.checked_add(1).ok_or("Kaggle version overflow")?;
     if !same_source(state, job, &remote)?
         || pull(state, job.owner(), &format!("{}/{next}", job.kernel))?.is_some()
@@ -742,6 +738,7 @@ pub(crate) fn cleanup(
                 json!({"output": output}),
             ));
         }
+        write_synced(&absence, "provider_delete")?;
     }
     Ok(
         json!({"job_id": job.job_id, "kernel": job.kernel, "version": version,

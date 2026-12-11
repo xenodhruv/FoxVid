@@ -1,8 +1,7 @@
 use clap::{Parser, Subcommand};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    env, fs,
+    env,
     path::PathBuf,
     process::{Command, ExitCode},
     time::Duration,
@@ -42,17 +41,13 @@ enum Action {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Prepare and validate the GPU model on a private CPU run.
+    /// Validate a candidate public Kaggle model on CPU for registry onboarding.
     Preflight {
-        /// Pinned public Kaggle Models package in the Wan Diffusers layout.
-        #[arg(long, conflicts_with_all = ["upstream", "private_bundle"])]
-        weights: Option<String>,
-        /// Validate the pinned public upstream model using temporary remote storage.
-        #[arg(long, conflicts_with = "private_bundle")]
-        upstream: bool,
-        /// Explicitly prepare a private offline bundle from the pinned upstream model.
+        #[arg(long, default_value = "wan-2.1-1.3b")]
+        model: String,
+        /// Pinned public Kaggle Models candidate in the adapter's expected layout.
         #[arg(long)]
-        private_bundle: bool,
+        weights: String,
         #[arg(long)]
         dry_run: bool,
     },
@@ -74,18 +69,6 @@ enum Action {
         steps: u32,
         #[arg(long, default_value_t = 42)]
         seed: u32,
-        /// Optional pinned Kaggle weights, formatted owner/slug/framework/variation/version.
-        #[arg(long)]
-        weights: Option<String>,
-        /// Completed CPU preflight ID. Required for GPU submission.
-        #[arg(long)]
-        prepared: Option<String>,
-        /// Private Kaggle dataset holding a saved output bundle from the reusable notebook.
-        #[arg(long, requires = "prepared")]
-        bundle: Option<String>,
-        /// Required for this experimental TPU adapter. A full Vidax Git commit.
-        #[arg(long)]
-        vidax_revision: Option<String>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -111,22 +94,10 @@ enum Action {
         /// Confirm that a legacy preflight bundle is no longer needed.
         #[arg(long)]
         discard_bundle: bool,
+        /// Record a legacy notebook as absent after confirming in the Kaggle browser.
+        #[arg(long, conflicts_with_all = ["confirm", "discard_bundle"])]
+        acknowledge_absent: bool,
     },
-}
-
-const WAN_SOURCE: &str = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers";
-const PREFLIGHT_FORMAT: u32 = 1;
-
-#[derive(Deserialize)]
-struct PreflightResult {
-    format: u32,
-    status: String,
-    model_source: String,
-    model_revision: String,
-    weights: Option<String>,
-    job_id: Option<String>,
-    #[serde(default)]
-    distribution: Option<String>,
 }
 
 fn kaggle(args: &[&str]) -> Result<String> {
@@ -170,6 +141,46 @@ fn pinned_weights(value: &str) -> bool {
         && parts[4].parse::<u32>().is_ok_and(|version| version > 0)
 }
 
+fn model_profile<'a>(registry: &'a Value, model: &str, device: &str) -> Result<&'a Value> {
+    if registry["id"] != model {
+        return Err(JobError::boxed(
+            "unknown_model",
+            format!("Unknown model {model}. Run foxvid models."),
+            json!({"model": model}),
+        ));
+    }
+    registry["profiles"].get(device).ok_or_else(|| {
+        JobError::boxed(
+            "unsupported_device",
+            format!("{model} has no {device} adapter."),
+            json!({"model": model, "device": device}),
+        )
+    })
+}
+
+fn registered_weights<'a>(profile: &'a Value, model: &str, device: &str) -> Result<&'a str> {
+    let details = json!({"model": model, "device": device});
+    if profile["supported"] != true {
+        return Err(JobError::boxed(
+            "unsupported_device",
+            format!("{device} inference is not supported for {model}."),
+            details,
+        ));
+    }
+    profile["kaggle_model"]
+        .as_str()
+        .filter(|handle| pinned_weights(handle))
+        .ok_or_else(|| {
+            JobError::boxed(
+                "model_not_onboarded",
+                format!(
+                    "{model} has no verified public Kaggle package for {device}. Run foxvid models."
+                ),
+                details,
+            )
+        })
+}
+
 fn run(cli: Cli) -> Result<Value> {
     let registry: Value = serde_json::from_str(MODEL)?;
     let state = &cli.state_dir;
@@ -183,32 +194,21 @@ fn run(cli: Cli) -> Result<Value> {
             dry_run,
         )?,
         Action::Preflight {
+            model,
             weights,
-            upstream,
-            private_bundle,
             dry_run,
         } => {
-            if weights
-                .as_deref()
-                .is_some_and(|handle| !pinned_weights(handle))
-            {
-                return Err("Preflight requires a versioned Kaggle model handle".into());
+            let profile = model_profile(&registry, &model, "gpu")?;
+            if !pinned_weights(&weights) {
+                return Err("Preflight requires a versioned Kaggle model handle: owner/model/framework/variation/version".into());
             }
-            let distribution = if weights.is_some() {
-                "kaggle"
-            } else if upstream {
-                "upstream"
-            } else if private_bundle {
-                "private"
-            } else {
-                return Err("Pass --weights with a pinned Kaggle Diffusers package or use --upstream. No compatible Kaggle package has been verified yet.".into());
-            };
             submit(
                 state,
                 cli.owner,
                 json!({
-                    "kind": "preflight", "device": "cpu", "source": WAN_SOURCE,
-                    "weights": weights, "distribution": distribution, "format": PREFLIGHT_FORMAT
+                    "kind": "preflight", "device": "cpu", "model": model, "weights": weights,
+                    "adapter": profile["adapter"], "source": profile["source"],
+                    "upstream_revision": profile["revision"],
                 }),
                 dry_run,
             )?
@@ -222,15 +222,10 @@ fn run(cli: Cli) -> Result<Value> {
             frames,
             steps,
             seed,
-            weights,
-            prepared,
-            bundle,
-            vidax_revision,
             dry_run,
         } => {
-            if registry["id"] != model {
-                return Err(format!("Unknown model {model}. Run foxvid models.").into());
-            }
+            let profile = model_profile(&registry, &model, &device)?;
+            let weights = registered_weights(profile, &model, &device)?;
             if prompt.trim().is_empty() || prompt.len() > 8192 {
                 return Err("Prompt must contain between 1 and 8192 UTF-8 bytes".into());
             }
@@ -243,89 +238,17 @@ fn run(cli: Cli) -> Result<Value> {
                 || (frames - 1) % 4 != 0
                 || !(1..=50).contains(&steps)
             {
-                return Err("Use dimensions in multiples of 32 with at most 832×480 pixels, 17–81 frames of form 4n+1, and 1–50 steps".into());
+                return Err("Use dimensions in multiples of 32 with at most 832x480 pixels, 17 to 81 frames of form 4n+1, and 1 to 50 steps".into());
             }
-            if weights
-                .as_deref()
-                .is_some_and(|handle| !pinned_weights(handle))
-            {
-                return Err("Weights must be a pinned Kaggle model handle: owner/slug/framework/variation/version".into());
-            }
-            let (prepared_kernel, prepared_dataset, weights, distribution) = if device == "gpu" {
-                if weights.is_some() {
-                    return Err("Pass --weights to preflight. GPU generation uses the source that passed preflight.".into());
-                }
-                let id = prepared
-                    .as_deref()
-                    .ok_or("Run preflight, fetch its report, then pass --prepared <job-id>")?;
-                let job = read_job(state, id)?;
-                let _ = lifecycle::version(state, &job)?;
-                let path = state.join(id).join("artifacts").join("preflight.json");
-                let report: PreflightResult =
-                    serde_json::from_slice(&fs::read(&path).map_err(|err| {
-                        format!(
-                            "Fetch the completed preflight report at {} first: {err}",
-                            path.display()
-                        )
-                    })?)?;
-                if job.kind != "preflight"
-                    || report.status != "ok"
-                    || report.format != PREFLIGHT_FORMAT
-                    || report.model_source != WAN_SOURCE
-                    || registry["profiles"]["gpu"]["revision"] != report.model_revision
-                    || (!job.legacy() && report.job_id.as_deref() != Some(id))
-                    || report
-                        .weights
-                        .as_deref()
-                        .is_some_and(|handle| !pinned_weights(handle))
-                {
-                    return Err(
-                        "This CPU preflight did not validate the configured GPU model".into(),
-                    );
-                }
-                let distribution = report.distribution.as_deref().unwrap_or("private");
-                match (distribution, bundle) {
-                    ("kaggle", None) if report.weights.is_some() => (None, None, report.weights, "kaggle"),
-                    ("upstream", None) if report.weights.is_none() => (None, None, None, "upstream"),
-                    ("private", Some(dataset)) if !job.legacy()
-                        && dataset.split_once('/').is_some_and(|(owner, name)| {
-                            cli.owner.as_deref() == Some(owner) && slug(name)
-                        }) => (None, Some(dataset), report.weights, "private"),
-                    ("private", None) if job.legacy() => (Some(job.kernel), None, report.weights, "private"),
-                    ("private", None) => return Err("Save this opt-in offline bundle as a private Kaggle dataset and pass --bundle owner/dataset".into()),
-                    _ => return Err("Prepared report and bundle flags do not match. Public preflights use no private dataset.".into()),
-                }
-            } else {
-                if prepared.is_some() {
-                    return Err("--prepared and --bundle are for the GPU adapter".into());
-                }
-                let distribution = if weights.is_some() {
-                    "kaggle"
-                } else {
-                    "upstream"
-                };
-                (None, None, weights, distribution)
-            };
-            if device == "tpu"
-                && !vidax_revision.as_ref().is_some_and(|revision| {
-                    revision.len() == 40 && revision.bytes().all(|c| c.is_ascii_hexdigit())
-                })
-            {
-                return Err("The experimental TPU adapter requires --vidax-revision with a 40-character commit".into());
-            }
-            let profile = &registry["profiles"][&device];
             submit(
                 state,
                 cli.owner,
                 json!({
                     "kind": "generate", "model": model, "device": device, "prompt": prompt,
                     "width": width, "height": height, "frames": frames, "steps": steps, "seed": seed,
-                    "weights": weights, "vidax_revision": vidax_revision,
-                    "distribution": distribution,
-                    "prepared_kernel": prepared_kernel, "prepared_dataset": prepared_dataset,
-                    "prepared_job_id": prepared, "preflight_format": PREFLIGHT_FORMAT,
-                    "accelerator": profile["accelerator"], "adapter": profile["adapter"],
-                    "source": profile["source"]
+                    "weights": weights, "accelerator": profile["accelerator"],
+                    "adapter": profile["adapter"], "source": profile["source"],
+                    "upstream_revision": profile["revision"],
                 }),
                 dry_run,
             )?
@@ -345,7 +268,14 @@ fn run(cli: Cli) -> Result<Value> {
             job,
             confirm,
             discard_bundle,
-        } => cleanup(state, &read_job(state, &job)?, confirm, discard_bundle)?,
+            acknowledge_absent,
+        } => cleanup(
+            state,
+            &read_job(state, &job)?,
+            confirm,
+            discard_bundle,
+            acknowledge_absent,
+        )?,
     };
     Ok(result)
 }
@@ -373,5 +303,42 @@ fn main() -> ExitCode {
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_requires_a_pinned_package_on_a_supported_device() {
+        let registry: Value = serde_json::from_str(MODEL).unwrap();
+        let model = registry["id"].as_str().unwrap();
+        let profile = model_profile(&registry, model, "gpu").unwrap();
+        let mut candidate = profile.clone();
+        let default = registered_weights(profile, model, "gpu");
+        if profile["kaggle_model"].is_null() {
+            assert_eq!(
+                default.unwrap_err().downcast::<JobError>().unwrap().code,
+                "model_not_onboarded"
+            );
+        }
+        candidate["kaggle_model"] = json!("publisher/model/pytorch/official");
+        assert!(registered_weights(&candidate, model, "gpu").is_err());
+        let pinned = "publisher/model/pytorch/official/1";
+        candidate["kaggle_model"] = json!(pinned);
+        assert_eq!(
+            registered_weights(&candidate, model, "gpu").unwrap(),
+            pinned
+        );
+        candidate["supported"] = json!(false);
+        assert_eq!(
+            registered_weights(&candidate, model, "tpu")
+                .unwrap_err()
+                .downcast::<JobError>()
+                .unwrap()
+                .code,
+            "unsupported_device"
+        );
     }
 }

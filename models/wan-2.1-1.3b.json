@@ -8,13 +8,17 @@
       "accelerator": "NvidiaTeslaT4",
       "source": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
       "revision": "0fad780a534b6463e45facd96134c9f345acfa5b",
-      "status": "awaiting corrected CPU preflight and live GPU verification"
+      "supported": true,
+      "kaggle_model": null,
+      "status": "awaiting compatible public package and CPU preflight"
     },
     "tpu": {
       "adapter": "wan-vidax",
       "accelerator": "TpuV5E8",
       "source": "Wan-AI/Wan2.1-T2V-1.3B",
-      "status": "experimental"
+      "supported": false,
+      "kaggle_model": null,
+      "status": "research only"
     }
   }
 }
