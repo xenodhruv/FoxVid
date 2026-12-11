@@ -8,6 +8,15 @@ GitHub is the source of truth. Work in small, independently testable changes. Re
 - Update affected documentation in the same commit. Record significant decisions in [DECISIONS](docs/DECISIONS.md). Use [ROADMAP](docs/ROADMAP.md) for status and [BENCHMARKS](docs/BENCHMARKS.md) for measured results.
 - Before publishing changes, run formatting, tests, Clippy, and the relevant worker checks. Review the staged files for personal identifiers, credentials, local state, caches, and generated output.
 
+## End-to-end verification
+
+1. Implement the change, build the CLI, and run the offline checks.
+2. Run the actual CLI against Kaggle using its existing authentication. Retrieve the exact job version's status, logs, and required artifacts yourself.
+3. Diagnose failures from the observed evidence. Fix the cause, then run a bounded retest on the existing managed notebook. Start with read-only checks and CPU when permitted. Require owner approval before allocating GPU or TPU resources. Never retry a failed job blindly or stage model weights locally.
+4. Verify the actual acceptance criteria and record measured results. Update the relevant docs and benchmarks, then commit and publish verified changes. Mocked tests are regression evidence only. Mark blocked or unverified live work explicitly.
+
+Use supported permission requests when the execution environment blocks a required live check. Explain the exact policy or connection failure if an authorized path remains unavailable. Request owner intervention only for the steps that require it. Keep credentials under the official client or provider secret manager.
+
 ```text
 cargo fmt --check
 cargo test --locked

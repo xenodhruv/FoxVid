@@ -9,6 +9,7 @@ No successful inference benchmark has been recorded. Offline tests and configure
 | Legacy transport smoke | Completed and returned `smoke.json`. | Kaggle CPU. No saved timing or exact hardware details. |
 | Legacy Wan model preflight | Failed when KaggleHub requested an undeclared attachment. No model load or render completed. | Kaggle CPU, Python 3.13 in the traceback. The terminal exception appeared around 32.24 seconds on Kaggle's log clock. This is neither end-to-end latency nor inference time. |
 | Public Wan package publication | Owner confirmed successful publication, public access and source integrity. Local review of the 19-file manifest confirmed 28,928,887,859 serving bytes. The text encoder accounts for 22,723,695,074 bytes. | Kaggle CPU with no accelerator use reported. Publication timing and peak memory were not recorded. Mounted CPU preflight is pending. |
+| Managed notebook, Wan preflight v1 | The owner confirmed that the first version was submitted and reported `ERROR`. | CPU requested with GPU and TPU disabled. Logs and measurements are pending authenticated Kaggle access from the agent host. |
 
 There is no measured GPU or TPU quota consumption for a FoxVid inference job.
 
