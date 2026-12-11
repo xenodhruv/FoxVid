@@ -74,6 +74,9 @@ enum Action {
         steps: u32,
         #[arg(long, default_value_t = 42)]
         seed: u32,
+        /// Kaggle execution limit in seconds, excluding queue time.
+        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u32).range(60..=3600))]
+        timeout_seconds: u32,
         #[arg(long)]
         dry_run: bool,
     },
@@ -114,9 +117,13 @@ fn kaggle(args: &[&str]) -> Result<String> {
             uvx
         }
     };
-    let result = command.args(args).output().map_err(|error| {
-        format!("Could not start the Kaggle client ({error}). Install uv or set FOXVID_KAGGLE.")
-    })?;
+    let result = command
+        .args(args)
+        .env("PYTHONIOENCODING", "utf-8")
+        .output()
+        .map_err(|error| {
+            format!("Could not start the Kaggle client ({error}). Install uv or set FOXVID_KAGGLE.")
+        })?;
     if !result.status.success() {
         let detail = format!(
             "{}\n{}",
@@ -230,6 +237,7 @@ fn run(cli: Cli) -> Result<Value> {
             frames,
             steps,
             seed,
+            timeout_seconds,
             dry_run,
         } => {
             let profile = model_profile(&registry, &model, &device)?;
@@ -254,6 +262,7 @@ fn run(cli: Cli) -> Result<Value> {
                 json!({
                     "kind": "generate", "model": model, "device": device, "prompt": prompt,
                     "width": width, "height": height, "frames": frames, "steps": steps, "seed": seed,
+                    "fps": 16, "timeout_seconds": timeout_seconds,
                     "weights": weights, "accelerator": profile["accelerator"],
                     "adapter": profile["adapter"], "source": profile["source"],
                     "upstream_revision": profile["revision"],

@@ -4,7 +4,7 @@ FoxVid is a headless CLI for running video inference on Kaggle. The Rust executa
 
 ## Current status
 
-CPU transport and the mounted preflight of the first public model package have passed live testing. The first GPU render is pending. TPU and image-to-video are research work. See the [roadmap](docs/ROADMAP.md) for evidence and blockers.
+CPU transport, mounted model preflight, and GPU text-to-video have passed live testing. The first T4 smoke test produced a decodable MP4. Visual quality at the smoke-test settings was poor. TPU and image-to-video are research work. See the [benchmarks](docs/BENCHMARKS.md) for measured results.
 
 ## Setup
 
@@ -27,11 +27,11 @@ If a Windows workspace sandbox blocks writes to uv's default directories, set `U
 After maintainers onboard a package, users select it by model ID.
 
 ```powershell
-$run = .\target\debug\foxvid.exe generate --model wan-2.1-1.3b --prompt "A cat walking through a garden" --width 256 --height 160 --frames 17 --steps 12 | ConvertFrom-Json
+$run = .\target\debug\foxvid.exe generate --model wan-2.1-1.3b --prompt "A cat walking through a garden" --width 256 --height 160 --frames 17 --steps 12 --seed 42 --timeout-seconds 780 | ConvertFrom-Json
 .\target\debug\foxvid.exe fetch $run.job_id --wait --output garden.mp4
 ```
 
-Generation requires an existing pinned public Kaggle package and uses one remote job per render. The GPU runtime limit is ten minutes. The registered Wan package passed CPU preflight. The GPU path still needs an approved smoke test.
+Generation requires a pinned public Kaggle package and uses one remote job per render. `generate --timeout-seconds` sets Kaggle's execution cap and defaults to 600 seconds. `generate --dry-run` shows the exact request, accelerator and cap before submission.
 
 ## Jobs
 

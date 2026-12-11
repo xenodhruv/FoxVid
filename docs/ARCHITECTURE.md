@@ -9,9 +9,9 @@
 
 ## Execution
 
-1. `generate` resolves the model profile and rejects an unavailable device or missing package before contacting Kaggle. Dry runs return planned metadata without saving a job or calling Kaggle.
+1. `generate` resolves the model profile and rejects an unavailable device or missing package before contacting Kaggle. Dry runs return the job specification, notebook metadata and provider execution limit without saving a job or calling Kaggle.
 2. The CLI writes a local submission intent and pushes a version of the private `<owner>/foxvid` notebook. A model input is pinned through `model_sources`. The CLI records Kaggle's acknowledged version. It rejects overlap and does not retry a push automatically.
-3. The worker loads from Kaggle's shared mount with offline model settings. Remote internet access is available for Python dependencies. It writes a single MP4 and timing manifest, or a small CPU preflight report when requested by a maintainer.
+3. The worker loads from Kaggle's shared mount with offline model settings. Remote internet access is available for Python dependencies. It writes a single MP4 and a manifest with denoising step count, software versions, phase timings and peak process and CUDA memory. Maintainer preflight writes a small CPU verification report.
 4. `status`, `logs`, and `fetch` use the exact recorded version. Fetch keeps data isolated by job and checks the expected artifact files.
 
 The Wan worker creates a temporary environment with system packages and without `ensurepip`. Kaggle's base pip targets the worker interpreter with `--python`, keeping dependency changes isolated while reusing Kaggle's installed PyTorch. [pip interpreter targeting](https://pip.pypa.io/en/stable/topics/python-option/)

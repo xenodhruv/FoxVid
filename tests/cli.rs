@@ -51,6 +51,44 @@ fn preflight_dry_run_pins_public_model_on_cpu_without_creating_state() {
 }
 
 #[test]
+fn generation_dry_run_reports_accelerator_and_execution_limit() {
+    let state = state_path();
+    let output = cli(&state)
+        .args([
+            "generate",
+            "--owner",
+            "fixture-owner",
+            "--prompt",
+            "rain",
+            "--width",
+            "256",
+            "--height",
+            "160",
+            "--frames",
+            "17",
+            "--steps",
+            "12",
+            "--timeout-seconds",
+            "780",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["timeout_seconds"], 780);
+    assert_eq!(result["job_spec"]["accelerator"], "NvidiaTeslaT4");
+    assert_eq!(result["job_spec"]["fps"], 16);
+    assert_eq!(result["metadata"]["enable_gpu"], true);
+    assert_eq!(result["metadata"]["enable_tpu"], false);
+    assert!(!state.exists());
+}
+
+#[test]
 fn unknown_model_is_a_structured_local_error() {
     let state = state_path();
     let output = cli(&state)
@@ -142,7 +180,10 @@ fn first_creation_uses_owner_inventory_and_requires_draft_confirmation() {
     );
     // Kaggle denies all version-qualified pulls in this fixture. Reuse relies
     // on the positively identified latest source and numeric notebook ID.
-    assert_eq!(fixture.call(mode, &["smoke"], true)["version"], 2);
+    let reused = fixture.call(mode, &["smoke"], true);
+    assert_eq!(reused["version"], 2);
+    let job = reused["job_id"].as_str().unwrap();
+    assert_eq!(fixture.call(mode, &["logs", job], true)["logs"], "12/12 █");
     fs::remove_file(fixture.0.join("remote/run.py")).unwrap();
     assert_eq!(
         fixture.call(mode, &["smoke", "--confirm-new-notebook"], false)["code"],

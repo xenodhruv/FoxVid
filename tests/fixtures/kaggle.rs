@@ -84,6 +84,11 @@ fn main() {
         ("kernels", "status") => {
             println!("{} has status \"KernelWorkerStatus.COMPLETE\"", args[2]);
         }
+        ("kernels", "logs") => {
+            assert_eq!(args[2], "fixture-owner/foxvid/2");
+            assert_eq!(env::var("PYTHONIOENCODING").unwrap(), "utf-8");
+            println!("12/12 █");
+        }
         other => panic!("Unexpected call {other:?}"),
     }
 }

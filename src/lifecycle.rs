@@ -611,6 +611,13 @@ pub(crate) fn submit(
     let kernel = format!("{owner}/{NOTEBOOK}");
     spec["job_id"] = json!(job_id);
     let kind = spec["kind"].as_str().ok_or("Job kind missing")?;
+    let timeout = match kind {
+        "smoke" => 120,
+        "preflight" => 3600,
+        _ => spec["timeout_seconds"]
+            .as_u64()
+            .ok_or("Job timeout missing")?,
+    };
     let attachments = |key: &str| spec[key].as_str().into_iter().collect::<Vec<_>>();
     let mut metadata = json!({
         "id": kernel, "title": NOTEBOOK, "code_file": "run.py",
@@ -622,9 +629,10 @@ pub(crate) fn submit(
         "dataset_sources": [],
     });
     if dry_run {
-        return Ok(
-            json!({"job_id": job_id, "kernel": kernel, "status": "prepared", "metadata": metadata}),
-        );
+        return Ok(json!({
+            "job_id": job_id, "kernel": kernel, "status": "prepared",
+            "metadata": metadata, "job_spec": spec, "timeout_seconds": timeout,
+        }));
     }
 
     let _lock = owner_lock(state, &owner)?;
@@ -666,19 +674,14 @@ pub(crate) fn submit(
     )?;
     write_synced(&dir.join("intent"), &expected_version.to_string())?;
 
-    let timeout = match job.kind.as_str() {
-        "smoke" => "120",
-        "preflight" => "3600",
-        _ if job.spec["device"] == "gpu" => "600",
-        _ => "1800",
-    };
+    let timeout = timeout.to_string();
     let mut args = vec![
         "kernels",
         "push",
         "-p",
         path_str(&dir)?,
         "--timeout",
-        timeout,
+        &timeout,
     ];
     if let Some(accelerator) = job.spec["accelerator"].as_str() {
         args.extend(["--accelerator", accelerator]);

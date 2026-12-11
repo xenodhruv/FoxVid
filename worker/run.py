@@ -231,10 +231,23 @@ def render_gpu(spec, output):
     prompt_embeds, negative_prompt_embeds = (tensor.to(device) for tensor in
                                              encode_wan_prompts(root, spec["prompt"], precision))
     encoded = time.perf_counter()
+    print(f"CPU prompt encoding finished in {encoded - validated:.1f}s", flush=True)
     pipe = load_wan_renderer(root, precision)
     pipe.enable_model_cpu_offload(gpu_id=0)
     pipe.vae.enable_tiling()
     loaded = time.perf_counter()
+    print(f"Render models loaded in {loaded - encoded:.1f}s ({precision})", flush=True)
+    steps_completed = 0
+    denoised = None
+
+    def record_step(_pipeline, _step, _timestep, tensors):
+        nonlocal steps_completed, denoised
+        steps_completed += 1
+        if steps_completed == spec["steps"]:
+            torch.cuda.synchronize(device)
+            denoised = time.perf_counter()
+        return tensors
+
     with torch.inference_mode():
         frames = pipe(
             prompt_embeds=prompt_embeds,
@@ -242,7 +255,10 @@ def render_gpu(spec, output):
             width=spec["width"], height=spec["height"], num_frames=spec["frames"],
             num_inference_steps=spec["steps"], guidance_scale=6.0,
             generator=torch.Generator(device=device).manual_seed(spec["seed"]),
+            callback_on_step_end=record_step, callback_on_step_end_tensor_inputs=[],
         ).frames[0]
+    if steps_completed != spec["steps"] or denoised is None:
+        raise RuntimeError(f"Expected {spec['steps']} denoising steps, got {steps_completed}")
     if len(frames) != spec["frames"]:
         raise RuntimeError(f"Expected {spec['frames']} frames, got {len(frames)}")
     rendered = time.perf_counter()
@@ -254,15 +270,21 @@ def render_gpu(spec, output):
             "file_validation_seconds": validated - installed,
             "cpu_prompt_load_and_encode_seconds": encoded - validated,
             "render_model_loading_seconds": loaded - encoded,
+            "denoising_seconds": denoised - loaded,
+            "decode_and_postprocess_seconds": rendered - denoised,
             "sample_and_decode_seconds": rendered - loaded,
             "export_seconds": exported - rendered,
             "verification_seconds": time.perf_counter() - exported}
     memory = {"device": properties.name, "device_memory_bytes": properties.total_memory,
+              "compute_capability": list(torch.cuda.get_device_capability(device)),
               "visible_cuda_devices": torch.cuda.device_count(), "render_dtype": str(precision),
               "peak_host_rss_bytes": peak_host_rss_bytes(),
               "cuda_peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
               "cuda_peak_reserved_bytes": torch.cuda.max_memory_reserved(device)}
-    return timings, memory
+    runtime = {"steps_completed": steps_completed, "torch": str(torch.__version__),
+               "cuda": torch.version.cuda, "diffusers": version("diffusers"),
+               "transformers": version("transformers"), "accelerate": version("accelerate")}
+    return timings, memory, runtime
 
 
 def main(spec, work_dir):
@@ -281,12 +303,13 @@ def main(spec, work_dir):
     adapters = {"wan-diffusers": render_gpu}
     started = time.perf_counter()
     output = work_dir / "video.mp4"
-    timings, memory = adapters[spec["adapter"]](spec, output)
+    timings, memory, runtime = adapters[spec["adapter"]](spec, output)
     if not output.is_file() or output.stat().st_size == 0:
         raise RuntimeError("The renderer did not produce an MP4")
     timings["worker_seconds"] = time.perf_counter() - started
     (work_dir / "manifest.json").write_text(json.dumps({
-        "job": spec, "timings": timings, "memory": memory, "fps": 16, "output": output.name,
+        "job": spec, "timings": timings, "memory": memory, "runtime": runtime,
+        "fps": 16, "output": output.name,
     }, indent=2), encoding="utf-8")
     print(json.dumps(timings), flush=True)
 
