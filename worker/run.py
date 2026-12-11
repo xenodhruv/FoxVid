@@ -14,6 +14,7 @@ GPU_PACKAGES = (
     "huggingface-hub>=0.34,<1", "Pillow>=10,<13", "sentencepiece", "ftfy", "imageio-ffmpeg",
 )
 MODEL_COMPONENTS = ("scheduler", "tokenizer", "text_encoder", "transformer", "vae")
+NEGATIVE_PROMPT = "blurry, jitter, subtitles, distorted anatomy, unstable background"
 
 
 def install(*packages):
@@ -57,16 +58,49 @@ def validate_model(root):
             raise ValueError(f"Missing {path}")
 
 
-def load_wan(root, precision):
+def encode_wan_prompts(root, prompt, precision):
     import torch
-    from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanPipeline
+    from diffusers import WanPipeline
+    from transformers import AutoTokenizer, UMT5EncoderModel
 
-    vae = AutoencoderKLWan.from_pretrained(root, subfolder="vae", torch_dtype=torch.float32,
-                                         use_safetensors=True, local_files_only=True)
-    pipe = WanPipeline.from_pretrained(root, vae=vae, torch_dtype=precision,
-                                      use_safetensors=True, local_files_only=True)
-    pipe.scheduler = UniPCMultistepScheduler.from_config(pipe.scheduler.config, flow_shift=8.0)
-    return pipe
+    tokenizer = AutoTokenizer.from_pretrained(root / "tokenizer", local_files_only=True)
+    # UMT5 stays on CPU and keeps BF16's wider exponent range. Only its embeddings
+    # survive this stage, so the encoder never shares memory with the render models.
+    encoder = UMT5EncoderModel.from_pretrained(
+        root / "text_encoder", dtype=torch.bfloat16, use_safetensors=True, local_files_only=True,
+    )
+    text_pipeline = WanPipeline(tokenizer=tokenizer, text_encoder=encoder, vae=None, scheduler=None)
+    with torch.inference_mode():
+        embeddings = text_pipeline.encode_prompt(prompt, negative_prompt=NEGATIVE_PROMPT,
+                                                 device=torch.device("cpu"))
+        embeddings = tuple(tensor.to(dtype=precision) for tensor in embeddings)
+        if not all(torch.isfinite(tensor).all().item() for tensor in embeddings):
+            raise RuntimeError("Wan prompt encoding produced non-finite embeddings at render precision")
+    return embeddings
+
+
+def load_wan_renderer(root, precision):
+    import torch
+    from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanPipeline, WanTransformer3DModel
+
+    vae = AutoencoderKLWan.from_pretrained(
+        root / "vae", torch_dtype=torch.float32, low_cpu_mem_usage=True,
+        use_safetensors=True, local_files_only=True,
+    )
+    transformer = WanTransformer3DModel.from_pretrained(
+        root / "transformer", torch_dtype=precision, low_cpu_mem_usage=True,
+        use_safetensors=True, local_files_only=True,
+    )
+    config = UniPCMultistepScheduler.load_config(root / "scheduler", local_files_only=True)
+    scheduler = UniPCMultistepScheduler.from_config(config, flow_shift=8.0)
+    return WanPipeline(tokenizer=None, text_encoder=None, vae=vae, transformer=transformer,
+                       scheduler=scheduler)
+
+
+def peak_host_rss_bytes():
+    from resource import RUSAGE_SELF, getrusage
+
+    return getrusage(RUSAGE_SELF).ru_maxrss * 1024
 
 
 def verify_mp4(path, expected_frames):
@@ -104,7 +138,11 @@ def preflight(spec, work_dir):
     from diffusers.utils import export_to_video
     from PIL import Image
 
-    pipe = load_wan(root, torch.float16)
+    if torch.cuda.is_available():
+        raise RuntimeError("CPU preflight unexpectedly received a CUDA accelerator")
+    encode_wan_prompts(root, "Clouds drift over a quiet lake.", torch.float16)
+    encoded = time.perf_counter()
+    pipe = load_wan_renderer(root, torch.float16)
     del pipe
     loaded = time.perf_counter()
     probe = Path("/kaggle/temp/foxvid-cpu-probe.mp4")
@@ -112,9 +150,14 @@ def preflight(spec, work_dir):
                     str(probe), fps=16)
     verify_mp4(probe, 17)
     report = {
-        "format": 2, "status": "ok", "model": spec["model"], "adapter": spec["adapter"],
+        "format": 3, "status": "ok", "model": spec["model"], "adapter": spec["adapter"],
         "job_id": spec["job_id"], "package": spec["weights"], "upstream_source": spec["source"],
         "expected_upstream_revision": spec["upstream_revision"], "files": inventory,
+        "checks": {"model_access": "kaggle_managed_mount",
+                   "model_hub_offline": os.environ.get("HF_HUB_OFFLINE") == "1",
+                   "cpu_prompt_encoding": "bfloat16", "cpu_render_models_loaded": True,
+                   "mp4_frames_decoded": 17},
+        "peak_host_rss_bytes": peak_host_rss_bytes(),
         "dependencies": {name: version(name) for name in (
             "kagglehub", "torch", "diffusers", "transformers", "accelerate",
             "huggingface-hub", "Pillow", "safetensors", "imageio-ffmpeg",
@@ -123,7 +166,9 @@ def preflight(spec, work_dir):
             "mount_resolution_seconds": resolved - started,
             "dependencies_seconds": installed - resolved,
             "file_validation_seconds": verified - installed,
-            "cpu_model_loading_seconds": loaded - verified,
+            "cpu_prompt_load_and_encode_seconds": encoded - verified,
+            "cpu_render_model_loading_seconds": loaded - encoded,
+            "mp4_probe_seconds": time.perf_counter() - loaded,
             "total_seconds": time.perf_counter() - started,
         },
     }
@@ -158,7 +203,10 @@ def render_gpu(spec, output):
 
     if not torch.cuda.is_available():
         raise RuntimeError("Kaggle did not allocate a CUDA device")
-    print(f"Using {torch.cuda.get_device_name(0)}", flush=True)
+    device = torch.device("cuda:0")
+    properties = torch.cuda.get_device_properties(device)
+    print(f"Using {properties.name} on {device}", flush=True)
+    torch.cuda.reset_peak_memory_stats(device)
     root = attached_model(spec["weights"])
     validate_model_layout(root)
     resolved = time.perf_counter()
@@ -167,18 +215,22 @@ def render_gpu(spec, output):
     from diffusers.utils import export_to_video
 
     validate_model(root)
+    validated = time.perf_counter()
     precision = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
-    pipe = load_wan(root, precision)
-    pipe.enable_model_cpu_offload()
+    prompt_embeds, negative_prompt_embeds = (tensor.to(device) for tensor in
+                                             encode_wan_prompts(root, spec["prompt"], precision))
+    encoded = time.perf_counter()
+    pipe = load_wan_renderer(root, precision)
+    pipe.enable_model_cpu_offload(gpu_id=0)
     pipe.vae.enable_tiling()
     loaded = time.perf_counter()
     with torch.inference_mode():
         frames = pipe(
-            prompt=spec["prompt"],
-            negative_prompt="blurry, jitter, subtitles, distorted anatomy, unstable background",
+            prompt_embeds=prompt_embeds,
+            negative_prompt_embeds=negative_prompt_embeds,
             width=spec["width"], height=spec["height"], num_frames=spec["frames"],
             num_inference_steps=spec["steps"], guidance_scale=6.0,
-            generator=torch.Generator(device="cuda").manual_seed(spec["seed"]),
+            generator=torch.Generator(device=device).manual_seed(spec["seed"]),
         ).frames[0]
     if len(frames) != spec["frames"]:
         raise RuntimeError(f"Expected {spec['frames']} frames, got {len(frames)}")
@@ -186,12 +238,20 @@ def render_gpu(spec, output):
     export_to_video(frames, str(output), fps=16)
     exported = time.perf_counter()
     verify_mp4(output, spec["frames"])
-    return {"dependencies_seconds": installed - resolved,
+    timings = {"dependencies_seconds": installed - resolved,
             "mount_resolution_seconds": resolved - started,
-            "model_validation_and_loading_seconds": loaded - installed,
+            "file_validation_seconds": validated - installed,
+            "cpu_prompt_load_and_encode_seconds": encoded - validated,
+            "render_model_loading_seconds": loaded - encoded,
             "sample_and_decode_seconds": rendered - loaded,
             "export_seconds": exported - rendered,
             "verification_seconds": time.perf_counter() - exported}
+    memory = {"device": properties.name, "device_memory_bytes": properties.total_memory,
+              "visible_cuda_devices": torch.cuda.device_count(), "render_dtype": str(precision),
+              "peak_host_rss_bytes": peak_host_rss_bytes(),
+              "cuda_peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+              "cuda_peak_reserved_bytes": torch.cuda.max_memory_reserved(device)}
+    return timings, memory
 
 
 def main(spec, work_dir):
@@ -210,19 +270,20 @@ def main(spec, work_dir):
     adapters = {"wan-diffusers": render_gpu}
     started = time.perf_counter()
     output = work_dir / "video.mp4"
-    timings = adapters[spec["adapter"]](spec, output)
+    timings, memory = adapters[spec["adapter"]](spec, output)
     if not output.is_file() or output.stat().st_size == 0:
         raise RuntimeError("The renderer did not produce an MP4")
     timings["worker_seconds"] = time.perf_counter() - started
     (work_dir / "manifest.json").write_text(json.dumps({
-        "job": spec, "timings": timings, "fps": 16, "output": output.name,
+        "job": spec, "timings": timings, "memory": memory, "fps": 16, "output": output.name,
     }, indent=2), encoding="utf-8")
     print(json.dumps(timings), flush=True)
 
 
 if __name__ == "__main__":
     spec = json.loads(JOB_SPEC_JSON)
-    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
+    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
+                      HF_ENABLE_PARALLEL_LOADING="false")
     if (spec["kind"] == "preflight" or spec.get("adapter") == "wan-diffusers") and not os.environ.get("FOXVID_WORKER_VENV"):
         environment = Path("/kaggle/temp/foxvid-venv")
         environment.parent.mkdir(parents=True, exist_ok=True)

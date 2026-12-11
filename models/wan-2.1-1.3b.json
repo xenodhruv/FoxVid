@@ -10,7 +10,7 @@
       "revision": "0fad780a534b6463e45facd96134c9f345acfa5b",
       "supported": true,
       "kaggle_model": null,
-      "status": "awaiting compatible public package and CPU preflight"
+      "status": "public package published; awaiting mounted CPU verification"
     },
     "tpu": {
       "adapter": "wan-vidax",

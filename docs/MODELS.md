@@ -67,7 +67,15 @@ Open a single temporary private interactive Kaggle notebook with **Accelerator s
 
 After processing, check the exact five-part version handle, file inventory, licence and signed-out accessibility. Download only the small `foxvid-publication.json` from notebook output. Stop the CPU session, detach and revoke the temporary token, and remove the disposable notebook after retaining the report.
 
-Submit `foxvid preflight --model wan-2.1-1.3b --weights <versioned-handle>` and fetch the completed report. Compare it with the retained publication manifest using `python maintainers/publish_wan.py compare <manifest> <preflight.json>`. This comparison reads two JSON files only. Promote `profiles.gpu.kaggle_model` only after the host and CPU checks pass. GPU and TPU stay idle during publication and CPU verification.
+Submit `foxvid preflight --model wan-2.1-1.3b --weights <versioned-handle>` and fetch the completed report. Compare it with the retained publication manifest using `python maintainers/publish_wan.py compare <manifest> <preflight.json>`. This reads two JSON files and requires the exact inventory and an offline managed mount, CPU prompt encoding, render model loading, and a decoded 17-frame synthetic MP4. Afterward, a CPU smoke can verify notebook reuse and prior-version fetches without rereading the weights. Promote `profiles.gpu.kaggle_model` only after the host and CPU checks pass. GPU and TPU stay idle during publication and CPU verification.
+
+## T4 memory plan
+
+The package contains 28.93 GB of serving files, including a 22.72 GB FP32 text encoder in five shards. Kaggle advertises two T4s with 16 GB each. FoxVid targets one device, `cuda:0`.
+
+The worker loads UMT5 on CPU in BF16 and checks that both prompt embeddings are finite at render precision. The encoder is released before the transformer and VAE are loaded. T4 uses an FP16 transformer because it lacks native BF16. The VAE uses FP32 and tiled decoding. Model CPU offload moves the transformer and VAE onto the selected T4 as needed. Only the small prompt embeddings go to CUDA from the text stage.
+
+The encoder's 16-bit weights are approximately 11.36 GB before temporary shard reads, CPU activations, and runtime overhead. This estimate does not establish a peak RAM or VRAM requirement. The CPU preflight exercises these separate loads and records process RSS. The subsequent first GPU job must measure both host and device memory. [Kaggle T4 memory](https://www.kaggle.com/product-announcements/735239) · [NVIDIA T4 compute capability](https://developer.nvidia.com/cuda/gpus/legacy) · [Diffusers model CPU offload](https://huggingface.co/docs/diffusers/optimization/memory)
 
 ## Accelerator compatibility
 

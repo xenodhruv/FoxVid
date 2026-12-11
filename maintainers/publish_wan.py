@@ -217,8 +217,13 @@ def compare(manifest_path, report_path):
     report = json.loads(report_path.read_text(encoding="utf-8"))
     handle = report.get("package", "")
     base, _, version = handle.rpartition("/")
+    required_checks = {"model_access": "kaggle_managed_mount", "model_hub_offline": True,
+                       "cpu_prompt_encoding": "bfloat16", "cpu_render_models_loaded": True,
+                       "mp4_frames_decoded": 17}
     if (manifest.get("source") != REPO or manifest.get("revision") != REVISION
-            or report.get("status") != "ok" or report.get("expected_upstream_revision") != REVISION
+            or report.get("format") != 3 or report.get("status") != "ok"
+            or report.get("expected_upstream_revision") != REVISION
+            or report.get("upstream_source") != REPO or report.get("checks") != required_checks
             or base != manifest.get("destination") or not re.fullmatch(r"[1-9][0-9]*", version)
             or not manifest.get("files") or manifest["files"] != report.get("files")):
         raise PublicationError("The mounted CPU preflight does not match the verified source manifest.")
