@@ -78,6 +78,12 @@ All three stored configurations report TPU enabled, GPU disabled, `TpuV5E8` and 
 
 Offline interception of the installed Kaggle CLI 2.2.5 / SDK 0.1.39 save request reconstructed from managed job files showed private scripts with TPU enabled, GPU disabled, `TpuV5E8`, internet enabled, 600 seconds and no explicit Docker image. Neither script carries notebook metadata. The client lacks [PR 1219](https://github.com/Kaggle/kaggle-cli/pull/1219/files), but neither reconstruction contains the stale selectors it removes. The stored digest does not establish the cause. [Issue 1197](https://github.com/Kaggle/kaggle-cli/issues/1197) describes a related failure. [Kernel metadata](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels_metadata.md) distinguishes script and notebook formats. Notebook-format execution remains untested.
 
+### Interactive control
+
+On 12 December 2026, the Kaggle editor showed TPU v5e-8 selected before the single FV-007 run. After startup the draft session showed **No Accelerator**. Preinstalled JAX 0.11.1 saw only `cpu:0` and reported that `libtpu.so` could not be opened. The [diagnostic cell](../maintainers/tpu_editor_probe.py) stopped before BF16 multiplication or the collective. There are no accelerator timings. This establishes CPU execution for that session. Account-wide TPU access remains undetermined.
+
+The editor showed **Draft Session off** after Run → Stop session, about 42 seconds after requesting the run. Displayed quota before and after was 30.00 GPU hours and 20.00 TPU hours remaining. The interactive result and prior batch output were archived locally before deleting the temporary notebook.
+
 ## Artwork acceptance target
 
 Use private artwork and a stationary shot with a blink, breathing and slight hair movement. Reject drift in face, costume, linework, palette, light, background or framing, broken motion and clips needing repair. Count accepted shots per provider hour including failures. Separate queue, startup, component load, text/image encoding, compilation, denoising, decoding, retrieval, warm reuse, memory peaks and quota.

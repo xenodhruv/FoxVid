@@ -4,7 +4,7 @@ FoxVid is a headless CLI for running video inference on Kaggle. The Rust executa
 
 ## Current status
 
-CPU transport, mounted model preflight, and GPU text-to-video have passed live testing. Wan produced one recognizable 480p clip on T4. Faithful animation of supplied artwork is the [product goal](docs/VISION.md). Image inputs are unsupported. TPU allocation is blocked. All three historical probes ran on CPU. See the [benchmarks](docs/BENCHMARKS.md).
+CPU transport, mounted model preflight, and GPU text-to-video have passed live testing. Wan produced one recognizable 480p clip on T4. Faithful animation of supplied artwork is the [product goal](docs/VISION.md). Image inputs are unsupported. TPU research is parked after three scheduled probes and one editor session ran on CPU. See the [benchmarks](docs/BENCHMARKS.md).
 
 ## Setup
 

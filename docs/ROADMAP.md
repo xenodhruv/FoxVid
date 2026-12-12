@@ -1,6 +1,6 @@
 # Roadmap
 
-**Active contract · FV-006 · Reconciliation, awaiting review.** Audit the five commits through `e89fd58`, reconcile notebook history and preserve the verified GPU path. Read-only provider checks and offline regression tests only. Manager review and owner approval precede merge. No follow-on work is authorized.
+**FV-006 and FV-007 complete.** The reviewed integration merged in PR #1 (`fd208d5`). FV-007 ran the editor control once, preserved the reports and removed the temporary notebook and obsolete worktree. The next contract is pending.
 
 | Mission | Status | Evidence or acceptance |
 | --- | --- | --- |
@@ -10,15 +10,14 @@
 | Verify the mounted public package and promote it | Complete | Kaggle's Python failed at `ensurepip` in v1. V2 passed with the isolated worker installed through Kaggle's base pip. All 19 files matched the publication manifest, and the exact handle is in the registry. |
 | Retrieve the first GPU render | Live verified | Managed notebook v3 completed on T4. The worker ran all 12 denoising steps. FFmpeg independently decoded all 17 frames of the retrieved MP4. Timings, peak memory and quota are in the benchmark. |
 | Validate a usable T4 render profile | Live verified | Managed notebook v4 produced a coherent cat-and-garden clip at 832 × 480. Evidence covers one prompt and seed. The benchmark records attention, latent checks, phase timings and quota. |
-| TPU allocation | Blocked | [Three CPU-only reports](BENCHMARKS.md#allocation-evidence). No TPU inference or hardware validation. |
+| TPU allocation | Parked | [Three scheduled attempts and one editor control ran on CPU](BENCHMARKS.md#allocation-evidence). |
 
-## Proposed order after review
+## Proposed order for future contracts
 
-1. Resolve the [candidate's distribution and hardware gates](MODELS.md#image-conditioning-candidate). Prove private image transfer, recovery and cleanup with synthetic input on CPU before using artwork.
-2. Validate a single keyframe against the artwork benchmark. Then evaluate first/last and intermediate anchors separately.
-3. Bound multi-clip jobs and measure warm throughput. Evaluate stronger models against the same quality and cost criteria.
-
-TPU work is parked independently. The sole proposed control needs explicit approval. Start one editor v5e-8 session on the existing temporary resource if supported, with quota available and no competing session. Stop within five minutes, even on failure. Use preinstalled JAX only. Require eight distinct TPU devices of the expected kind and a synchronized BF16 matrix product with a checked cross-device sum. Success establishes interactive access and narrows the issue to batch delivery. CPU-only leaves allocation blocked. Missing runtime, partial devices or bad arithmetic leave validation incomplete. Stop the session and confirm idle in every case.
+1. Establish the [LTX-Video 2B 0.9.8 distilled candidate's](MODELS.md#image-conditioning-candidate) exact checkpoints, licensing, redistribution eligibility, accelerator compatibility and image-conditioning capabilities. Keep Wan 2.2 TI2V 5B as the alternative.
+2. Prove private image transfer, recovery and cleanup with synthetic input on CPU before using artwork.
+3. Validate a single keyframe against the artwork benchmark. Evaluate first/last and intermediate anchors separately.
+4. Bound multi-clip jobs and measure warm throughput. Evaluate stronger models against the same quality and cost criteria.
 
 ## Optimization backlog
 
