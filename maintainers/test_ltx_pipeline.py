@@ -102,6 +102,7 @@ class LtxPipelineTests(unittest.TestCase):
             # Upstream offload moves the second pass off the GPU (notebook v10 failure).
             self.assertIs(calls[0]["offload_to_cpu"], False)
             self.assertIs(calls[0]["enhance_prompt"], False)
+            self.assertEqual(len(calls), 1)
             self.assertEqual(tuple(images.shape), (1, 3, 17, 192, 288))
             self.assertEqual(len(marks), 10)
             self.assertEqual(text["text_dtype"], "torch.bfloat16")
