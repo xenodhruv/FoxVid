@@ -89,10 +89,19 @@ enum Action {
         job: String,
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Retain the provider log and submission metadata for diagnosis.
+        #[arg(long)]
+        keep_diagnostics: bool,
         #[arg(long)]
         wait: bool,
         #[arg(long, requires = "wait")]
         timeout_seconds: Option<u64>,
+    },
+    /// Preview local cleanup of a completed, superseded managed job.
+    Prune {
+        job: String,
+        #[arg(long)]
+        confirm: bool,
     },
     /// Preview or confirm cleanup of a legacy notebook or an unsubmitted job.
     Cleanup {
@@ -277,11 +286,21 @@ fn run(cli: Cli) -> Result<Value> {
         Action::Fetch {
             job,
             output,
+            keep_diagnostics,
             wait,
             timeout_seconds,
         } => {
             let timeout = wait.then(|| Duration::from_secs(timeout_seconds.unwrap_or(1200)));
-            fetch(state, &read_job(state, &job)?, output, timeout)?
+            fetch(
+                state,
+                &read_job(state, &job)?,
+                output,
+                timeout,
+                keep_diagnostics,
+            )?
+        }
+        Action::Prune { job, confirm } => {
+            lifecycle::prune(state, &read_job(state, &job)?, confirm)?
         }
         Action::Cleanup {
             job,

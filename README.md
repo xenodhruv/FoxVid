@@ -4,7 +4,7 @@ FoxVid is a headless CLI for running video inference on Kaggle. The Rust executa
 
 ## Current status
 
-CPU transport, mounted model preflight, and GPU text-to-video have passed live testing. Wan produced one recognizable 480p clip on T4. Faithful animation of supplied artwork is the [product goal](docs/VISION.md). Image inputs are unsupported. TPU research is parked after three scheduled probes and one editor session ran on CPU. See the [benchmarks](docs/BENCHMARKS.md).
+CPU transport, mounted model preflight, and GPU text-to-video have passed live testing. Wan produced one recognizable 480p clip on T4. Faithful animation of supplied artwork is the [product goal](docs/VISION.md). Image inputs are unsupported. TPU allocation is a critical unresolved blocker. See the [benchmarks](docs/BENCHMARKS.md).
 
 ## Setup
 
@@ -36,6 +36,8 @@ Generation requires a pinned public Kaggle package and uses one remote job per r
 ## Jobs
 
 Keep the same `.foxvid` state directory when using `status`, `logs`, or `fetch` with a job ID. `fetch --wait` polls for up to 20 minutes by default. Submission dry runs use no Kaggle compute. See [Architecture](docs/ARCHITECTURE.md) for error codes, notebook reuse, and cleanup.
+
+`fetch --output garden.mp4` delivers the video directly to the chosen path. Use `--keep-diagnostics` on first retrieval to retain the provider log and submission metadata. Preview local cleanup with `foxvid prune <job-id>` and add `--confirm` to apply it. Clients running from different folders must share the same absolute `FOXVID_STATE_DIR` to coordinate.
 
 Before the first submission, run `foxvid notebook-check`. If both `foxvid` and `foxvid-video` are absent from your Kaggle work, including drafts, pass `--confirm-new-notebook` on that first submission. The check itself never starts compute.
 

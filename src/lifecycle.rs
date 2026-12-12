@@ -148,15 +148,13 @@ fn owner_lock(state: &Path, owner: &str) -> Result<File> {
     Ok(lock)
 }
 
-// A probe reuses one scratch directory under the owner lock, including after a crash.
+// Never claim a pre-existing directory, even after an interrupted operation.
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(state: &Path, owner: &str) -> Result<Self> {
-        let dir = state.join(format!(".{owner}.probe"));
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-        }
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = state.join(format!(".{owner}.{}.{nonce}.probe", std::process::id()));
         fs::create_dir(&dir)?;
         Ok(Self(dir))
     }
@@ -718,6 +716,7 @@ pub(crate) fn fetch(
     job: &Job,
     output: Option<PathBuf>,
     wait: Option<Duration>,
+    keep_diagnostics: bool,
 ) -> Result<Value> {
     let version = version(state, job)?;
     let reference = format!("{}/{version}", job.kernel);
@@ -757,6 +756,22 @@ pub(crate) fn fetch(
     let (expected, pattern) = job.artifact();
     let _lock = owner_lock(state, job.owner())?;
     let dir = job.dir(state).join("artifacts");
+    if let Some(destination) = &output {
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        if parent.starts_with(state.canonicalize()?)
+            && !parent.starts_with(dir.canonicalize().unwrap_or_else(|_| dir.clone()))
+        {
+            return Err(job.error(
+                "reserved_output",
+                "Choose a path outside FoxVid recovery state",
+                Value::Null,
+            ));
+        }
+    }
     let scratch = Scratch::new(state, job.owner())?;
     fs::create_dir_all(&dir)?;
     kaggle(&[
@@ -796,28 +811,149 @@ pub(crate) fn fetch(
         }
         response["probe_status"] = report["status"].clone();
     }
-    for name in required {
-        fs::rename(scratch.0.join(name), dir.join(name))?;
+    if job.kind == "preflight" && !job.legacy() {
+        let report: Value = serde_json::from_reader(File::open(scratch.0.join(expected))?)?;
+        if report["job_id"] != job.job_id || report["status"] != "ok" {
+            return Err(job.error(
+                "invalid_preflight",
+                "Preflight report does not match this job",
+                json!({"version":version}),
+            ));
+        }
     }
-    let artifact = dir.join(expected);
-    let result = match output {
-        Some(destination) if destination != artifact => {
-            let mut input = File::open(&artifact)?;
+    if job.kind == "generate" {
+        let manifest: Value =
+            serde_json::from_reader(File::open(scratch.0.join("manifest.json"))?)?;
+        if manifest["job"]["job_id"] != job.job_id || manifest["output"] != expected {
+            return Err(job.error(
+                "invalid_manifest",
+                "Render manifest does not match this job",
+                json!({"version": version}),
+            ));
+        }
+        publish_file(&scratch.0.join("manifest.json"), &dir.join("manifest.json"))?;
+    }
+    if keep_diagnostics {
+        for entry in fs::read_dir(&scratch.0)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && entry.path().extension().is_some_and(|ext| ext == "log")
+            {
+                publish_file(&entry.path(), &dir.join(entry.file_name()))?;
+            }
+        }
+    }
+    let result = output.unwrap_or_else(|| dir.join(expected));
+    publish_file(&scratch.0.join(expected), &result)?;
+    response["output"] = json!(result);
+    if !keep_diagnostics
+        && !job.legacy()
+        && job.kernel.ends_with("/foxvid")
+        && intent(state, job)? == Some(version)
+    {
+        remove_metadata(state, job, &mut response)?;
+    }
+    Ok(response)
+}
+
+fn publish_file(source: &Path, destination: &Path) -> Result<()> {
+    // Linking publishes a complete file atomically. Identical retries are safe.
+    match fs::hard_link(source, destination) {
+        Ok(()) => Ok(()),
+        Err(_) if destination.is_file() => {
+            let mut a = std::io::BufReader::new(File::open(source)?);
+            let mut b = std::io::BufReader::new(File::open(destination)?);
+            use std::io::Read;
+            let mut left = [0; 16384];
+            let mut right = [0; 16384];
+            if a.get_ref().metadata()?.len() == b.get_ref().metadata()?.len() {
+                loop {
+                    let n = a.read(&mut left)?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    b.read_exact(&mut right[..n])?;
+                    if left[..n] != right[..n] {
+                        break;
+                    }
+                }
+            }
+            Err(JobError::boxed(
+                "output_exists",
+                "Destination contains different data. Choose another output path.",
+                json!({"path":destination}),
+            ))
+        }
+        Err(_) => {
+            let mut input = File::open(source)?;
             let mut target = OpenOptions::new()
                 .create_new(true)
                 .write(true)
-                .open(&destination)?;
+                .open(destination)?;
             if let Err(error) = std::io::copy(&mut input, &mut target) {
                 drop(target);
-                let _ = fs::remove_file(&destination);
+                let _ = fs::remove_file(destination);
                 return Err(error.into());
             }
-            destination
+            Ok(())
         }
-        _ => artifact,
-    };
-    response["output"] = json!(result);
-    Ok(response)
+    }
+}
+
+fn remove_metadata(state: &Path, job: &Job, response: &mut Value) -> Result<()> {
+    if job.dir(state).canonicalize()?.parent() != Some(state.canonicalize()?.as_path()) {
+        return Err("Job directory escapes state".into());
+    }
+    let path = job.dir(state).join("kernel-metadata.json");
+    if path.is_file() {
+        let meta: Value = serde_json::from_reader(File::open(&path)?)?;
+        if meta["id"] == job.kernel && meta["code_file"] == "run.py" {
+            fs::remove_file(path)?;
+            response["metadata_removed"] = json!(true);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn prune(state: &Path, job: &Job, confirm: bool) -> Result<Value> {
+    let _lock = owner_lock(state, job.owner())?;
+    let version = read_submission(state, job)?.ok_or("Preserve unresolved submission")?;
+    let reference = format!("{}/{version}", job.kernel);
+    let dir = job.dir(state);
+    if !job.kernel.ends_with("/foxvid")
+        || intent(state, job)? != Some(version)
+        || dir.canonicalize()?.parent() != Some(state.canonicalize()?.as_path())
+        || !usable_file(&dir.join("artifacts").join(job.artifact().0))?
+        || (job.kind == "generate" && !usable_file(&dir.join("artifacts/manifest.json"))?)
+    {
+        return Err(job.error(
+            "prune_blocked",
+            "Require a managed job with matching intent and saved results",
+            Value::Null,
+        ));
+    }
+    let (id, next) = discover(state, job.owner(), &job.kernel)?;
+    if version >= next.saturating_sub(1) || remote_status(&reference)?.status != "complete" {
+        return Err(job.error(
+            "prune_blocked",
+            "Keep current or incomplete job records",
+            Value::Null,
+        ));
+    }
+    let remote = pull_version(state, job.owner(), &reference)?.ok_or("Version unavailable")?;
+    if Some(remote.id) != id || !same_source(state, job, &remote)? {
+        return Err(job.error(
+            "prune_blocked",
+            "Notebook source or ID mismatch",
+            Value::Null,
+        ));
+    }
+    let mut result = json!({"job_id":job.job_id,"version":version,"action":"remove_superseded_source_and_metadata","status":if confirm {"pruned"} else {"dry_run"}});
+    if confirm {
+        remove_metadata(state, job, &mut result)?;
+        fs::remove_file(dir.join("run.py"))?;
+    }
+    Ok(result)
 }
 
 fn require_artifact(job: &Job, path: &Path, version: u32) -> Result<()> {
@@ -901,7 +1037,29 @@ pub(crate) fn cleanup(
             return Ok(json!({"job_id": job.job_id, "status": "intent_abandoned"}));
         }
         if confirm {
-            fs::remove_dir_all(&dir)?;
+            let allowed = ["kernel-metadata.json", "run.py", "job.json"];
+            for item in fs::read_dir(&dir)? {
+                let item = item?;
+                if !item.file_type()?.is_file()
+                    || !allowed.iter().any(|name| item.file_name() == *name)
+                {
+                    return Err(job.error(
+                        "cleanup_blocked",
+                        "Unrecognized files in job directory",
+                        Value::Null,
+                    ));
+                }
+            }
+            if dir.canonicalize()?.parent() != Some(state.canonicalize()?.as_path()) {
+                return Err("Job directory escapes state".into());
+            }
+            for name in allowed {
+                let path = dir.join(name);
+                if path.is_file() {
+                    fs::remove_file(path)?;
+                }
+            }
+            fs::remove_dir(dir)?;
         }
         return Ok(
             json!({"job_id": job.job_id, "status": if confirm { "cleaned" } else { "dry_run" },

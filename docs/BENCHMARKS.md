@@ -87,3 +87,9 @@ The editor showed **Draft Session off** after Run → Stop session, about 42 sec
 ## Artwork acceptance target
 
 Use private artwork and a stationary shot with a blink, breathing and slight hair movement. Reject drift in face, costume, linework, palette, light, background or framing, broken motion and clips needing repair. Count accepted shots per provider hour including failures. Separate queue, startup, component load, text/image encoding, compilation, denoising, decoding, retrieval, warm reuse, memory peaks and quota.
+
+### FV-008 read-only comparison
+
+The signed-in editor states that TPUs require identity verification. Verify eligibility separately from quota. Its only TPU choice during review was v5e-8. [Kaggle CLI 2.2.5](https://pypi.org/project/kaggle/2.2.5/) predates [the upstream fix](https://github.com/Kaggle/kaggle-cli/pull/1219). [SDK 0.1.39](https://pypi.org/project/kagglesdk/0.1.39/) does not replace the CLI serializer.
+
+[Public notebook v13](https://www.kaggle.com/code/stpeteishii/initialize-tpu-v5e-8-keras-over-jax-approach/log) requested TpuV5E8 and logged eight TpuDevice IDs from 0 through 7. [Public script v3](https://www.kaggle.com/code/maximmarkovbb/frida-tpu-embed-cache-human/log) also requested that shape and produced JAX TPU initialization warnings. Those warnings alone cannot establish computation. Neither run establishes current capacity. Ask [Kaggle support](https://www.kaggle.com/contact) to confirm eligibility and placement before another allocation.

@@ -1,6 +1,6 @@
 # Roadmap
 
-**FV-006 and FV-007 complete.** The reviewed integration merged in PR #1 (`fd208d5`). FV-007 ran the editor control once, preserved the reports and removed the temporary notebook and obsolete worktree. The next contract is pending.
+**FV-008 · Workspace cleanup and TPU recovery.** FV-006 merged in PR #1. FV-007 recorded the editor control. TPU access is a critical unresolved blocker pending eligibility confirmation.
 
 | Mission | Status | Evidence or acceptance |
 | --- | --- | --- |
@@ -10,7 +10,7 @@
 | Verify the mounted public package and promote it | Complete | Kaggle's Python failed at `ensurepip` in v1. V2 passed with the isolated worker installed through Kaggle's base pip. All 19 files matched the publication manifest, and the exact handle is in the registry. |
 | Retrieve the first GPU render | Live verified | Managed notebook v3 completed on T4. The worker ran all 12 denoising steps. FFmpeg independently decoded all 17 frames of the retrieved MP4. Timings, peak memory and quota are in the benchmark. |
 | Validate a usable T4 render profile | Live verified | Managed notebook v4 produced a coherent cat-and-garden clip at 832 × 480. Evidence covers one prompt and seed. The benchmark records attention, latent checks, phase timings and quota. |
-| TPU allocation | Parked | [Three scheduled attempts and one editor control ran on CPU](BENCHMARKS.md#allocation-evidence). |
+| TPU allocation | Critical blocker | [Three scheduled attempts and one editor control ran on CPU](BENCHMARKS.md#allocation-evidence). Confirm account eligibility with Kaggle before requesting a bounded hardware test. |
 
 ## Proposed order for future contracts
 
@@ -22,7 +22,7 @@
 ## Optimization backlog
 
 - Compare split GPU encoder/renderer placement with independent work on both T4s. Separate loading from encoding and measure peak RAM and VRAM.
-- Evaluate hardware-specific quantization, fewer steps, efficient attention, VAE decoding and compiled graph reuse with visual checks.
+- Evaluate distillation, hardware-specific quantization, fewer steps, efficient attention, VAE decoding and compiled graph reuse with visual checks.
 - Compare cold and warm runs, independent seeds, model reuse, bounded batches and partial-result recovery. Test native timing and anime frame holds.
 - After allocation evidence, evaluate mounted weights, TorchTPU and JAX/Vidax compatibility, tensor and sequence parallelism, compile cost and quality.
 

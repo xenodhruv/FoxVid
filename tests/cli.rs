@@ -225,6 +225,36 @@ fn historical_probe_fetch_distinguishes_cpu_completion_and_preserves_prior_evide
     let remote = fixture.0.join("remote/probe.json");
     let report = r#"{"format":1,"job_id":"job-a","kind":"tpu_probe","requested":"TpuV5E8","status":"no_tpu_allocated"}"#;
     fs::write(&remote, report).unwrap();
+    let destination = fixture.0.join("requested.json");
+    let path = destination.to_str().unwrap();
+    let custom = ["fetch", "job-a", "--output", path];
+    fs::write(dir.join("intent"), "5").unwrap();
+    let metadata = dir.join("kernel-metadata.json");
+    fs::write(
+        &metadata,
+        r#"{"id":"fixture-owner/foxvid","code_file":"run.py"}"#,
+    )
+    .unwrap();
+    fixture.call(
+        "history",
+        &["fetch", "job-a", "--output", path, "--keep-diagnostics"],
+        true,
+    );
+    assert!(metadata.exists());
+    assert!(!dir.join("artifacts/probe.json").exists());
+    fixture.call("history", &custom, true);
+    assert!(!metadata.exists());
+    assert!(dir.join("intent").exists());
+    fs::write(&destination, "original").unwrap();
+    assert_eq!(
+        fixture.call("history", &custom, false)["code"],
+        "output_exists"
+    );
+    assert_eq!(fs::read_to_string(destination).unwrap(), "original");
+    assert_eq!(
+        fixture.call("history", &["prune", "job-a", "--confirm"], false)["code"],
+        "prune_blocked"
+    );
     let args = ["fetch", "job-a"];
     let result = fixture.call("history", &args, true);
     assert_eq!(result["probe_status"], "no_tpu_allocated");
