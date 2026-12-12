@@ -1,77 +1,44 @@
 # FoxVid
 
-FoxVid is a headless CLI for running video inference on Kaggle. The Rust executable submits jobs and retrieves results. Model weights, ML dependencies, and inference stay remote.
+**A Rust CLI for remote AI video inference on Kaggle.**
 
-## Current status
+> **Archived engineering experiment.** Active development has ended. FoxVid demonstrated remote video generation, but it did not reach the quality, turnaround, or cost needed for production anime.
 
-MiniMax H3 is the primary production target. The dual-T4 route has an offline prototype and awaits licensing and live qualification. Wan 1.3B and LTX 2B are verified historical baselines. See the [H3 deployment plan](docs/MODELS.md#minimax-h3-production-target).
+FoxVid submits a render, tracks its exact notebook version, and retrieves the MP4. The local CLI handles configuration and job state. Python inference, accelerator dependencies, and model weights stay on Kaggle.
 
-CPU transport, mounted model preflight, and GPU text-to-video have passed live testing. Wan produced one recognizable 480p clip on T4. Faithful animation of supplied artwork is the [product goal](docs/VISION.md). Private image transport passed a live CPU test with a synthetic image. The LTX-Video 2B distilled image-to-video adapter is implemented and passes offline checks, and produced its first live clip on two T4s from a synthetic keyframe: coherent, on-model motion in about 3.5 minutes of worker time. FV-016 added end-frame and intermediate keyframes and warm multi-clip batches: with keyframes, owner-approved anime stills stay on-model, though in-betweens can read as cross-fades. TPU allocation is a critical unresolved blocker. See the [benchmarks](docs/BENCHMARKS.md).
+## Architecture
 
-## Setup
-
-Install Rust to build from source. Use Kaggle's CLI for authentication.
-
-```powershell
-cargo build --locked
-uvx --with six kaggle auth login
-$env:FOXVID_OWNER = 'your-kaggle-username'
-.\target\debug\foxvid.exe doctor
-.\target\debug\foxvid.exe models
+```mermaid
+flowchart LR
+    CLI["Local Rust CLI"] -->|"Submit and track version"| Job["One managed private Kaggle notebook"]
+    Inputs["Private image inputs"] -->|"SHA-256 checked mount"| Job
+    Models["Versioned Kaggle model packages"] -->|"Mounted weights"| Job
+    Job --> Worker["Python worker on remote accelerators"]
+    Worker -->|"MP4 and run receipt"| CLI
 ```
 
-`doctor` checks quota. FoxVid uses `uvx --with six kaggle` by default. Set `FOXVID_KAGGLE` to an existing Kaggle executable if you have one. Kaggle credentials stay with the official client.
+The CLI checks notebook ownership before use, keeps versioned receipts for recovery, and supports guarded cleanup of job inputs and disposable local files. The worker loads pinned model attachments without repeatedly fetching weights from upstream. [Architecture and lifecycle](docs/ARCHITECTURE.md)
 
-If a Windows workspace sandbox blocks writes to uv's default directories, set `UV_CACHE_DIR` and `UV_TOOL_DIR` to writable directories such as `.uv-cache` and `.uv-tools` inside the workspace. This leaves the Kaggle login in its existing location.
+## What ran
 
-## Generation
+- **Text-to-video.** Wan 2.1 1.3B generated a recognizable cat-and-garden clip at 832 × 480 from its pinned package. The worker used one T4 in a dual-T4 allocation.
+- **Image-to-video and keyframes.** LTX-Video 2B distilled rendered first-frame, first/last-frame, and three-keyframe clips. The third anchor improved character consistency. The blink partly cross-faded and secondary motion remained limited.
+- **Dual GPU and warm batches.** LTX placed the T5 encoder on one T4 and rendering on the other. One job rendered three separately conditioned clips while reusing loaded components. [Model adapters](docs/MODELS.md) · [Visual review](docs/BENCHMARKS.md#keyframe-control-and-warm-batch)
 
-After maintainers onboard a package, users select it by model ID.
+## Measured performance
 
-```powershell
-$run = .\target\debug\foxvid.exe generate --model wan-2.1-1.3b --prompt "A cat walking through a garden" --width 832 --height 480 --frames 33 --steps 50 --seed 42 --timeout-seconds 1500 | ConvertFrom-Json
-.\target\debug\foxvid.exe fetch $run.job_id --wait --timeout-seconds 3600 --output garden.mp4
-```
+| Kaggle run | Output | Worker time | Provider turnaround |
+| --- | --- | --- | --- |
+| Wan v4 · one T4 used | 832 × 480, 33 frames | 1,242.7 s | Complete within 24m 34s of local job creation |
+| LTX v12 · two T4s | 576 × 384, 49 frames | 212.1 s | About 8.1 min from submit to retrieval |
+| LTX v13 · two T4s, three clips | 736 × 416, 49 frames each | 320.6 s total | Unmeasured |
 
-Image-to-video uses a keyframe PNG with the output's aspect ratio (3:2 for the default 576 × 384). Pad it with `--pad-to WxH --background RRGGBB` if needed; FoxVid never crops artwork. The keyframe travels through a temporary private dataset, as in the transport test, and the worker checks its SHA-256 before rendering.
+In v13, model loading took **141.6 s** once. The two warm clips averaged **50.4 s** each. These measurements cover different workloads and timing boundaries. [Full benchmark record](docs/BENCHMARKS.md)
 
-```powershell
-$run = .\target\debug\foxvid.exe generate --model ltx-video-2b-distilled --image keyframe.png --prompt "She blinks slowly and her hair sways" --timeout-seconds 900 | ConvertFrom-Json
-.\target\debug\foxvid.exe fetch $run.job_id --wait --timeout-seconds 3600 --output shot.mp4
-.\target\debug\foxvid.exe cleanup $run.job_id --confirm
-```
+## Research and limits
 
-LTX uses its fixed distilled schedule, so it takes no `--steps`. Defaults are 576 × 384, 49 frames, 24 fps and seed 42. Add `--end end.png` to anchor the last frame and `--keyframe 24=middle.png` (repeatable) for intermediate frames. All keyframes need the output aspect ratio and the same size; nothing is cropped.
+- **JAX/TPU.** A maintainer diagnostic checks device placement, BF16 computation, and cross-device collectives. Earlier runs fell back to CPU, and a later headless request never reached execution. FoxVid recorded no successful TPU computation or TPU video inference. [Allocation evidence](docs/BENCHMARKS.md#post-verification-scheduled-control)
+- **MiniMax H3.** The repository preserves an offline-tested headless adapter prototype and pinned checkpoint research. FoxVid did not run H3 on a GPU or TPU. Deployment remained subject to runtime qualification and territorial licensing. [H3 research](docs/MODELS.md#minimax-h3-research)
+- **Loading experiments.** The FV-017 snapshot preserves a tested synthetic-weight prototype for a single-pass LTX checkpoint reader and an FP16 T5 packaging study. It records test results and unmeasured hypotheses separately. [Loading study](docs/research/FV-017.md)
 
-To render several clips with one model load, describe them in a JSON file and run `foxvid batch clips.json`:
-
-```json
-{"width": 736, "height": 416, "pad_to": "1679x949", "background": "645060",
- "clips": [
-  {"prompt": "She smiles", "seed": 42, "image": "start.png"},
-  {"prompt": "She smiles", "seed": 42, "image": "start.png", "end": "end.png"},
-  {"prompt": "She smiles", "seed": 42, "image": "start.png", "keyframes": {"24": "middle.png"}, "end": "end.png"}
- ]}
-```
-
-`fetch` returns each clip, and recovers the finished ones if a later clip fails. See [keyframes and batches](docs/ARCHITECTURE.md#keyframe-conditioning-and-warm-batches).
-
-Generation requires a pinned Kaggle package and uses one remote job per render. `generate --timeout-seconds` sets Kaggle's execution cap and defaults to 600 seconds. The example sets a longer cap for the measured 480p profile. `generate --dry-run` shows the exact request, accelerator and cap before submission.
-
-## Jobs
-
-Keep the same `.foxvid` state directory when using `status`, `logs`, or `fetch` with a job ID. `fetch --wait` polls for up to 20 minutes by default. Submission dry runs use no Kaggle compute. See [Architecture](docs/ARCHITECTURE.md) for error codes, notebook reuse, and cleanup.
-
-`fetch --output garden.mp4` delivers the video directly to the chosen path. Use `--keep-diagnostics` on first retrieval to retain the provider log and submission metadata. Preview local cleanup with `foxvid prune <job-id>` and add `--confirm` to apply it. Clients running from different folders must share the same absolute `FOXVID_STATE_DIR` to coordinate.
-
-Before the first submission, run `foxvid notebook-check`. If both `foxvid` and `foxvid-video` are absent from your Kaggle work, including drafts, pass `--confirm-new-notebook` on that first submission. The check itself never starts compute.
-
-## Private image transport test
-
-`smoke --image frame.png` normalizes one PNG locally, uploads it to a new private per-job dataset, and has a CPU run verify the mounted SHA-256. Add `--dry-run` to validate the image and see the plan without contacting Kaggle. After `fetch`, run `foxvid cleanup <job-id>` to preview deletion of the temporary dataset and add `--confirm` to delete it. Your source file is never modified. See [private image input](docs/ARCHITECTURE.md#private-image-input).
-
-## Project docs
-
-[Vision](docs/VISION.md) · [Architecture](docs/ARCHITECTURE.md) · [Decisions](docs/DECISIONS.md) · [Models and publishing](docs/MODELS.md) · [Benchmarks](docs/BENCHMARKS.md) · [Roadmap](docs/ROADMAP.md)
-
-[Kaggle kernel CLI](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels.md) · [Kaggle notebooks](https://www.kaggle.com/docs/notebooks)
+FoxVid was developed by Dhruv with AI-assisted engineering from OpenAI Codex, Claude, and ChatGPT. [Project closure](docs/ROADMAP.md) · [Historical CLI instructions](https://github.com/xenodhruv/FoxVid/blob/b4562853bf1aef598e7e4666dcf7f108953fe3e3/README.md)

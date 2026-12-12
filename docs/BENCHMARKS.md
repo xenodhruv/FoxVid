@@ -44,7 +44,7 @@ Record actual devices, dependency versions, and quota snapshots. Worker timings 
 
 ## First visually usable T4 clip
 
-Managed notebook version 4 completed on 12 December 2026 (IST). It used the same pinned public Wan 2.1 Diffusers package as version 3. The [README command](../README.md#generation) gives the exact request, with package flow shift 3, guidance 5, 512-token conditioning and seed 42. Local FFmpeg decoded 33 distinct H.264 frames at 832 × 480 and 16 fps (2.0625 s). Visual review showed a recognizable black cat walking toward the camera through grass and flowers, with coherent forward movement and no severe color or geometry artifacts.
+Managed notebook version 4 completed on 12 December 2026 (IST). It used the same pinned public Wan 2.1 Diffusers package as version 3. The [README command](https://github.com/xenodhruv/FoxVid/blob/b4562853bf1aef598e7e4666dcf7f108953fe3e3/README.md#generation) gives the exact request, with package flow shift 3, guidance 5, 512-token conditioning and seed 42. Local FFmpeg decoded 33 distinct H.264 frames at 832 × 480 and 16 fps (2.0625 s). Visual review showed a recognizable black cat walking toward the camera through grass and flowers, with coherent forward movement and no severe color or geometry artifacts.
 
 | Worker phase | Time |
 | --- | ---: |
@@ -191,6 +191,8 @@ Vidax measured the exact 0.9.8 distilled 2B variant for single-scale **text-to-v
 Measure 576 × 384 × 49 on each approved backend. Separate file loading, text and image encoding, compile, warm denoising, upscaling, decoding, peak host/device memory and billed time. Use the same supplied artwork, output duration and acceptance criteria. Compare first-frame runs across backends before comparing endpoint and interior-anchor quality on native CUDA.
 
 ## H3 dual-T4 proposal
+
+Historical feasibility proposal. The external timings below are third-party results. FoxVid did not run this benchmark.
 
 Third-party measurements bound expectations. MrKK4 reports 104.5 to 58.8 s per step at 0.7 MP for split versus TP2, and roughly 208 to 81 s for 124-frame video VAE encode/decode. Its reported 544 × 960 T2VA six-step example took 212 s warm. Chinokikiss reports an eight-step 1216 × 704 ten-second Ref2VA job at 1,639.16 s foreground plus 365.36 s offline bake. Quifox reports 670.12 s of stage time for 832 × 480 FL2VA on a single T4 at eight steps, and 227.18 s for four with conditioning cached. These runs differ in model, encoder, resolution, steps and timing boundary. [MrKK4 results](https://github.com/MrKK4/ComfyUI-MultiGPU-Kaggle/tree/844bbb503e7f80f8d50500f66fb6492a96f898cc#measured-on-kaggle-2-t4) · [Chinokikiss report](https://github.com/chinokikiss/minimax-h3-2xt4/blob/35b830b3c68aa5da0428daf5b9e7811b41664023/docs/reports/H3_TURBO_085MP_10S_E2E_20261030.md) · [Quifox results](https://huggingface.co/quifox/H3-Turbo-Runtime)
 
