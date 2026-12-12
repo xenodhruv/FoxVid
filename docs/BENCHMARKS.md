@@ -75,6 +75,21 @@ FV-012 ran on 12 December 2026 using a 64 × 48 synthetic geometric PNG, not art
 
 The OAuth login renewed at 14:39 IST was valid for both attempts. The previous login stopped working within about three hours, not 12.
 
+## LTX package CPU preflight
+
+FV-014, managed notebook version 9, 12 December 2026, Kaggle CPU, PyTorch 2.11.0+cpu. Package `dhruvxkaggle/foxvid-ltx-video-2b-0-9-8-distilled/pytorch/native-safetensors/1` (public, 15 files, 25,895,900,973 bytes). All 10 serving files matched `foxvid-publication.json` and the pinned upstream SHA-256 in [Models](MODELS.md). The mount was offline from the Hub. BF16 T5 encoding, FP32→BF16 loading of the 1,923,385,472-parameter transformer, VAE and upsampler, and conditioning preprocessing passed.
+
+| Stage | Seconds |
+| --- | --- |
+| Dependencies (worker venv) | 27.6 |
+| SHA-256 of all files | 160.0 |
+| T5 load (CPU, BF16) | 15.3 |
+| Prompt encoding (CPU, BF16) | 229.8 |
+| Render model loading (CPU) | 31.6 |
+| Total worker | 507.9 |
+
+Peak worker RSS was 19,804,807,168 bytes (18.4 GiB). GPU and TPU quota stayed at 0.00 h used. CPU prompt encoding is why the GPU adapter encodes on the second T4.
+
 ## Allocation evidence
 
 Read-only review of three completed private Kaggle **script** runs. Worker times cover inventory only.

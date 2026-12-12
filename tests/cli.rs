@@ -711,17 +711,48 @@ fn image_to_video_requests_are_checked_locally_before_the_registry() {
             .unwrap()
             .contains("8n+1")
     );
-    // A valid request reaches the registry, which holds no verified package yet.
-    let pending = error(&[
-        "--image",
-        image,
-        "--pad-to",
-        "72x48",
-        "--background",
-        "ffffff",
-        "--dry-run",
-    ]);
-    assert_eq!(pending["code"], "model_not_onboarded");
+    let output = cli(&state)
+        .args(ltx)
+        .args([
+            "--image",
+            image,
+            "--pad-to",
+            "72x48",
+            "--background",
+            "ffffff",
+        ])
+        .args(["--timeout-seconds", "900", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let spec = &plan["job_spec"];
+    assert_eq!(spec["adapter"], "ltx-native");
+    assert_eq!(
+        (spec["width"].clone(), spec["height"].clone()),
+        (576.into(), 384.into())
+    );
+    assert_eq!(
+        (spec["frames"].clone(), spec["fps"].clone()),
+        (49.into(), 24.into())
+    );
+    assert!(spec["steps"].is_null() && spec["guidance"].is_null());
+    assert_eq!(
+        spec["code_revision"],
+        "50f0aef1297574a4b29acbdb874e3a363a6d5f2e"
+    );
+    assert_eq!(spec["input"]["frames"][0]["width"], 72);
+    assert_eq!(
+        plan["metadata"]["dataset_sources"][0],
+        spec["input"]["attachment"]
+    );
+    assert_eq!(plan["metadata"]["model_sources"][0], spec["weights"]);
+    assert_eq!(plan["metadata"]["enable_gpu"], true);
+    assert_eq!(plan["timeout_seconds"], 900);
     let wan = cli(&state)
         .args(["generate", "--prompt", "rain", "--image", image])
         .output()
@@ -734,7 +765,7 @@ fn image_to_video_requests_are_checked_locally_before_the_registry() {
 }
 
 #[test]
-fn models_lists_wan_and_unverified_ltx() {
+fn models_lists_wan_and_ltx() {
     let state = state_path();
     let output = cli(&state).arg("models").output().unwrap();
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
