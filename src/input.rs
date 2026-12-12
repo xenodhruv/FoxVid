@@ -477,7 +477,7 @@ pub(crate) fn receipt(state: &Path, job: &Job) -> Result<Option<Value>> {
     }
 }
 
-/// Check a retrieved smoke report against the job's input binding.
+/// Check a retrieved smoke report or render manifest against the job's input binding.
 pub(crate) fn check_report(job: &Job, report: &Value) -> Result<()> {
     let input = &job.spec["input"];
     let verified = &report["input"];

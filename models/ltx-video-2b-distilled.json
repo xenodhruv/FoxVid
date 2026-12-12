@@ -1,0 +1,31 @@
+{
+  "id": "ltx-video-2b-distilled",
+  "mode": "image-to-video",
+  "license": "LTX-Video Open Weights 0.X; text encoder terms per docs/MODELS.md",
+  "defaults": {
+    "width": 576,
+    "height": 384,
+    "frames": 49,
+    "fps": 24
+  },
+  "profiles": {
+    "gpu": {
+      "adapter": "ltx-native",
+      "accelerator": "NvidiaTeslaT4",
+      "source": "Lightricks/LTX-Video",
+      "revision": "8984fa25007f376c1a299016d0957a37a2f797bb",
+      "code_revision": "50f0aef1297574a4b29acbdb874e3a363a6d5f2e",
+      "supported": true,
+      "kaggle_model": null,
+      "status": "native two-pass first-frame adapter implemented; waiting for a verified model package; image-to-video not verified"
+    },
+    "tpu": {
+      "adapter": "ltx-vidax",
+      "accelerator": "TpuV5E8",
+      "source": "Lightricks/LTX-Video",
+      "supported": false,
+      "kaggle_model": null,
+      "status": "research only"
+    }
+  }
+}

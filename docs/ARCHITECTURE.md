@@ -37,7 +37,7 @@ For historical TPU jobs, `fetch` reads the exact notebook/version and checks the
 
 ## Private image input
 
-Implemented for transport only. `smoke --image frame.png` carries one still to a CPU run and verifies its bytes there. No renderer consumes it yet, and no generation option accepts images.
+`smoke --image frame.png` carries one still to a CPU run and verifies its bytes there. `generate --model ltx-video-2b-distilled --image frame.png` uses the same dataset lifecycle: the worker verifies the mounted SHA-256 before rendering, writes the verification into `manifest.json`, and `fetch` checks it against the job before `cleanup` may delete the input. Image-to-video is implemented but not yet live verified.
 
 **Local normalization** (`src/image.rs`) happens before any Kaggle call. The source file is only read. FoxVid accepts one PNG up to 32 MiB, 4096 per side and 3840 × 2160 decoded pixels. It rejects truncated or corrupt data, animated PNG, non-sRGB gamma, and an ICC or chromaticity profile without an sRGB declaration. Output is a new 8-bit RGB PNG with no ancillary chunks, so text, EXIF and color metadata are removed. Palette, grayscale, low or 16-bit depth and opaque alpha are converted and listed in `transforms`. Transparent pixels need `--background`. `--pad-to WxH` centers the image on that background. FoxVid never crops or scales.
 

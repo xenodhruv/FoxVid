@@ -4,7 +4,7 @@ FoxVid is a headless CLI for running video inference on Kaggle. The Rust executa
 
 ## Current status
 
-CPU transport, mounted model preflight, and GPU text-to-video have passed live testing. Wan produced one recognizable 480p clip on T4. Faithful animation of supplied artwork is the [product goal](docs/VISION.md). Private image transport passed a live CPU test with a synthetic image. No model animates images yet. TPU allocation is a critical unresolved blocker. See the [benchmarks](docs/BENCHMARKS.md).
+CPU transport, mounted model preflight, and GPU text-to-video have passed live testing. Wan produced one recognizable 480p clip on T4. Faithful animation of supplied artwork is the [product goal](docs/VISION.md). Private image transport passed a live CPU test with a synthetic image. The LTX-Video 2B distilled image-to-video adapter is implemented and passes offline checks, but it waits for a verified model package and has not rendered live, so image-to-video is unverified. TPU allocation is a critical unresolved blocker. See the [benchmarks](docs/BENCHMARKS.md).
 
 ## Setup
 
@@ -31,7 +31,17 @@ $run = .\target\debug\foxvid.exe generate --model wan-2.1-1.3b --prompt "A cat w
 .\target\debug\foxvid.exe fetch $run.job_id --wait --timeout-seconds 3600 --output garden.mp4
 ```
 
-Generation requires a pinned public Kaggle package and uses one remote job per render. `generate --timeout-seconds` sets Kaggle's execution cap and defaults to 600 seconds. The example sets a longer cap for the measured 480p profile. `generate --dry-run` shows the exact request, accelerator and cap before submission.
+Image-to-video uses a keyframe PNG with the output's aspect ratio (3:2 for the default 576 × 384). Pad it with `--pad-to WxH --background RRGGBB` if needed; FoxVid never crops artwork. The keyframe travels through a temporary private dataset, as in the transport test, and the worker checks its SHA-256 before rendering.
+
+```powershell
+$run = .\target\debug\foxvid.exe generate --model ltx-video-2b-distilled --image keyframe.png --prompt "She blinks slowly and her hair sways" --timeout-seconds 900 | ConvertFrom-Json
+.\target\debug\foxvid.exe fetch $run.job_id --wait --timeout-seconds 3600 --output shot.mp4
+.\target\debug\foxvid.exe cleanup $run.job_id --confirm
+```
+
+LTX uses its fixed distilled schedule, so it takes no `--steps`. Defaults are 576 × 384, 49 frames, 24 fps and seed 42.
+
+Generation requires a pinned Kaggle package and uses one remote job per render. `generate --timeout-seconds` sets Kaggle's execution cap and defaults to 600 seconds. The example sets a longer cap for the measured 480p profile. `generate --dry-run` shows the exact request, accelerator and cap before submission.
 
 ## Jobs
 

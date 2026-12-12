@@ -2,6 +2,13 @@
   "id": "wan-2.1-1.3b",
   "mode": "text-to-video",
   "license": "Apache-2.0",
+  "defaults": {
+    "width": 512,
+    "height": 288,
+    "frames": 33,
+    "steps": 24,
+    "fps": 16
+  },
   "profiles": {
     "gpu": {
       "adapter": "wan-diffusers",

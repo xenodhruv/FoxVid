@@ -673,3 +673,79 @@ fn rejected_attachment_and_lagging_reads_keep_the_input() {
     fs::remove_file(fixture.0.join("remote/metadata-404")).unwrap();
     assert_eq!(fixture.call(mode, &discard, true)["status"], "deleted");
 }
+
+#[test]
+fn image_to_video_requests_are_checked_locally_before_the_registry() {
+    let state = state_path();
+    fs::create_dir_all(&state).unwrap();
+    let keyframe = state.join("keyframe.png");
+    synthetic_png(&keyframe, false);
+    let image = keyframe.to_str().unwrap();
+    let ltx = [
+        "generate",
+        "--model",
+        "ltx-video-2b-distilled",
+        "--prompt",
+        "she blinks",
+    ];
+    let error = |extra: &[&str]| -> Value {
+        let output = cli(&state).args(ltx).args(extra).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        serde_json::from_slice(&output.stderr).unwrap()
+    };
+    assert_eq!(error(&[])["code"], "image_mismatch");
+    assert_eq!(
+        error(&["--image", image])["code"],
+        "keyframe_aspect_mismatch"
+    );
+    assert!(
+        error(&["--image", image, "--pad-to", "72x48", "--steps", "8"])["error"]
+            .as_str()
+            .unwrap()
+            .contains("fixed distilled schedule")
+    );
+    assert!(
+        error(&["--image", image, "--pad-to", "72x48", "--frames", "48"])["error"]
+            .as_str()
+            .unwrap()
+            .contains("8n+1")
+    );
+    // A valid request reaches the registry, which holds no verified package yet.
+    let pending = error(&[
+        "--image",
+        image,
+        "--pad-to",
+        "72x48",
+        "--background",
+        "ffffff",
+        "--dry-run",
+    ]);
+    assert_eq!(pending["code"], "model_not_onboarded");
+    let wan = cli(&state)
+        .args(["generate", "--prompt", "rain", "--image", image])
+        .output()
+        .unwrap();
+    let wan: Value = serde_json::from_slice(&wan.stderr).unwrap();
+    assert_eq!(wan["code"], "image_mismatch");
+    assert!(!state.join("provider-must-not-run").exists());
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 1, "no job state");
+    fs::remove_dir_all(&state).unwrap();
+}
+
+#[test]
+fn models_lists_wan_and_unverified_ltx() {
+    let state = state_path();
+    let output = cli(&state).arg("models").output().unwrap();
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ids: Vec<_> = result["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["wan-2.1-1.3b", "ltx-video-2b-distilled"]);
+    assert_eq!(result["models"][1]["mode"], "image-to-video");
+    assert_eq!(result["models"][1]["defaults"]["fps"], 24);
+    assert!(!state.exists());
+}

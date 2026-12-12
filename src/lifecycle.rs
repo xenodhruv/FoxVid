@@ -646,8 +646,10 @@ pub(crate) fn submit(
     spec["job_id"] = json!(job_id);
     let kind = spec["kind"].as_str().ok_or("Job kind missing")?;
     let diagnostic = kind == "tpu_diagnostic";
-    if image.is_some() != spec["input"].is_object() || (image.is_some() && kind != "smoke") {
-        return Err("Image input is only supported by the CPU transport smoke".into());
+    if image.is_some() != spec["input"].is_object()
+        || (image.is_some() && kind != "smoke" && kind != "generate")
+    {
+        return Err("Image input is only supported by the transport smoke and generation".into());
     }
     let timeout = match kind {
         "smoke" if image.is_some() => 300,
@@ -915,6 +917,14 @@ pub(crate) fn fetch(
                 "Render manifest does not match this job",
                 json!({"version": version}),
             ));
+        }
+        if job.spec["input"].is_object() {
+            input::check_report(job, &manifest)?;
+            input::record_verified(state, job)?;
+            response["input_verified"] = json!(true);
+            response["next"] = json!(
+                "Preview deletion of the temporary input dataset with foxvid cleanup JOB, then add --confirm."
+            );
         }
         publish_file(&scratch.0.join("manifest.json"), &dir.join("manifest.json"))?;
     }

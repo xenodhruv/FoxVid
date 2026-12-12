@@ -13,7 +13,10 @@ mod lifecycle;
 use lifecycle::{JobError, cleanup, fetch, notebook_check, read_job, status, submit};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const MODEL: &str = include_str!("../models/wan-2.1-1.3b.json");
+const MODELS: [&str; 2] = [
+    include_str!("../models/wan-2.1-1.3b.json"),
+    include_str!("../models/ltx-video-2b-distilled.json"),
+];
 const WORKER: &str = include_str!("../worker/run.py");
 
 #[derive(Parser)]
@@ -74,7 +77,7 @@ enum Action {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Submit a private text-to-video job and return its job ID.
+    /// Submit a private generation job and return its job ID.
     Generate {
         #[arg(long, default_value = "wan-2.1-1.3b")]
         model: String,
@@ -82,14 +85,25 @@ enum Action {
         device: String,
         #[arg(long)]
         prompt: String,
-        #[arg(long, default_value_t = 512)]
-        width: u32,
-        #[arg(long, default_value_t = 288)]
-        height: u32,
-        #[arg(long, default_value_t = 33)]
-        frames: u32,
-        #[arg(long, default_value_t = 24)]
-        steps: u32,
+        /// Keyframe PNG for image-to-video models. It travels through a temporary private dataset.
+        #[arg(long)]
+        image: Option<PathBuf>,
+        /// Pad the keyframe to WIDTHxHEIGHT. The image is never cropped or scaled locally.
+        #[arg(long, requires = "image", value_parser = image::parse_size)]
+        pad_to: Option<(u32, u32)>,
+        /// Hex color used for padding and for compositing transparent pixels.
+        #[arg(long, requires = "image", value_parser = image::parse_color)]
+        background: Option<[u8; 3]>,
+        /// Output width. Defaults to the model's registered profile.
+        #[arg(long)]
+        width: Option<u32>,
+        #[arg(long)]
+        height: Option<u32>,
+        #[arg(long)]
+        frames: Option<u32>,
+        /// Sampling steps for models without a fixed schedule.
+        #[arg(long)]
+        steps: Option<u32>,
         #[arg(long, default_value_t = 42)]
         seed: u32,
         /// Kaggle execution limit in seconds, excluding queue time.
@@ -183,15 +197,21 @@ fn pinned_weights(value: &str) -> bool {
         && parts[4].parse::<u32>().is_ok_and(|version| version > 0)
 }
 
-fn model_profile<'a>(registry: &'a Value, model: &str, device: &str) -> Result<&'a Value> {
-    if registry["id"] != model {
-        return Err(JobError::boxed(
-            "unknown_model",
-            format!("Unknown model {model}. Run foxvid models."),
-            json!({"model": model}),
-        ));
-    }
-    registry["profiles"].get(device).ok_or_else(|| {
+fn find_model<'a>(registry: &'a [Value], model: &str) -> Result<&'a Value> {
+    registry
+        .iter()
+        .find(|entry| entry["id"] == model)
+        .ok_or_else(|| {
+            JobError::boxed(
+                "unknown_model",
+                format!("Unknown model {model}. Run foxvid models."),
+                json!({"model": model}),
+            )
+        })
+}
+
+fn model_profile<'a>(entry: &'a Value, model: &str, device: &str) -> Result<&'a Value> {
+    entry["profiles"].get(device).ok_or_else(|| {
         JobError::boxed(
             "unsupported_device",
             format!("{model} has no {device} adapter."),
@@ -223,13 +243,34 @@ fn registered_weights<'a>(profile: &'a Value, model: &str, device: &str) -> Resu
         })
 }
 
+/// The keyframe must already have the output aspect ratio, so the remote side only
+/// resamples it and never crops artwork away.
+fn check_aspect(frame: &Value, width: u32, height: u32) -> Result<()> {
+    let (w, h) = (frame["width"].as_u64(), frame["height"].as_u64());
+    match (w, h) {
+        (Some(w), Some(h)) if w * u64::from(height) == h * u64::from(width) => Ok(()),
+        _ => Err(JobError::boxed(
+            "keyframe_aspect_mismatch",
+            format!(
+                "The keyframe is {}x{} but the output is {width}x{height}. Use a keyframe with the same aspect ratio, or --pad-to with a matching size.",
+                w.unwrap_or(0),
+                h.unwrap_or(0)
+            ),
+            json!({"keyframe": [w, h], "output": [width, height]}),
+        )),
+    }
+}
+
 fn run(cli: Cli) -> Result<Value> {
-    let registry: Value = serde_json::from_str(MODEL)?;
+    let registry = MODELS
+        .iter()
+        .map(|text| serde_json::from_str(text))
+        .collect::<serde_json::Result<Vec<Value>>>()?;
     let state = &cli.state_dir;
     let result = match cli.action {
         Action::Doctor => json!({"provider": "kaggle", "quota": kaggle(&["quota"])?}),
         Action::NotebookCheck => notebook_check(state, cli.owner.as_deref())?,
-        Action::Models => json!({"models": [registry]}),
+        Action::Models => json!({"models": registry}),
         Action::TpuDiagnostic { dry_run } => submit(
             state,
             cli.owner,
@@ -272,7 +313,7 @@ fn run(cli: Cli) -> Result<Value> {
             weights,
             dry_run,
         } => {
-            let profile = model_profile(&registry, &model, "gpu")?;
+            let profile = model_profile(find_model(&registry, &model)?, &model, "gpu")?;
             if !pinned_weights(&weights) {
                 return Err("Preflight requires a versioned Kaggle model handle: owner/model/framework/variation/version".into());
             }
@@ -282,7 +323,7 @@ fn run(cli: Cli) -> Result<Value> {
                 json!({
                     "kind": "preflight", "device": "cpu", "model": model, "weights": weights,
                     "adapter": profile["adapter"], "source": profile["source"],
-                    "upstream_revision": profile["revision"],
+                    "upstream_revision": profile["revision"], "code_revision": profile["code_revision"],
                 }),
                 dry_run,
                 cli.confirm_new_notebook,
@@ -293,6 +334,9 @@ fn run(cli: Cli) -> Result<Value> {
             model,
             device,
             prompt,
+            image: path,
+            pad_to,
+            background,
             width,
             height,
             frames,
@@ -301,37 +345,102 @@ fn run(cli: Cli) -> Result<Value> {
             timeout_seconds,
             dry_run,
         } => {
-            let profile = model_profile(&registry, &model, &device)?;
-            let weights = registered_weights(profile, &model, &device)?;
+            let entry = find_model(&registry, &model)?;
+            let profile = model_profile(entry, &model, &device)?;
             if prompt.trim().is_empty() || prompt.len() > 8192 {
                 return Err("Prompt must contain between 1 and 8192 UTF-8 bytes".into());
             }
-            if !(128..=832).contains(&width)
-                || !(128..=832).contains(&height)
-                || width % 32 != 0
-                || height % 32 != 0
-                || width * height > 832 * 480
-                || !(17..=81).contains(&frames)
-                || (frames - 1) % 4 != 0
-                || !(1..=50).contains(&steps)
-            {
-                return Err("Use dimensions in multiples of 32 with at most 832x480 pixels, 17 to 81 frames of form 4n+1, and 1 to 50 steps".into());
+            let defaults = &entry["defaults"];
+            let pick = |value: Option<u32>, key: &str| {
+                value
+                    .or_else(|| defaults[key].as_u64().map(|v| v as u32))
+                    .ok_or_else(|| format!("{model} has no default {key}"))
+            };
+            let (width, height, frames) = (
+                pick(width, "width")?,
+                pick(height, "height")?,
+                pick(frames, "frames")?,
+            );
+            let mut spec = json!({
+                "kind": "generate", "model": model, "device": device, "prompt": prompt,
+                "width": width, "height": height, "frames": frames, "seed": seed,
+                "fps": defaults["fps"], "timeout_seconds": timeout_seconds,
+                "accelerator": profile["accelerator"],
+                "adapter": profile["adapter"], "source": profile["source"],
+                "upstream_revision": profile["revision"],
+            });
+            let image_to_video = entry["mode"] == "image-to-video";
+            if image_to_video != path.is_some() {
+                return Err(JobError::boxed(
+                    "image_mismatch",
+                    if image_to_video {
+                        format!("{model} animates a keyframe. Pass --image keyframe.png.")
+                    } else {
+                        format!("{model} is text-to-video and takes no --image.")
+                    },
+                    json!({"model": model}),
+                ));
             }
+            if image_to_video {
+                // Fixed distilled schedule: the step count is part of the recipe.
+                if steps.is_some() {
+                    return Err(format!(
+                        "{model} uses its fixed distilled schedule; remove --steps"
+                    )
+                    .into());
+                }
+                if !(256..=768).contains(&width)
+                    || !(256..=768).contains(&height)
+                    || width % 32 != 0
+                    || height % 32 != 0
+                    || width * height > 768 * 512
+                    || !(9..=121).contains(&frames)
+                    || (frames - 1) % 8 != 0
+                {
+                    return Err("Use dimensions in multiples of 32 from 256 to 768 with at most 768x512 pixels, and 9 to 121 frames of form 8n+1".into());
+                }
+                spec["code_revision"] = profile["code_revision"].clone();
+            } else {
+                let steps = pick(steps, "steps")?;
+                if !(128..=832).contains(&width)
+                    || !(128..=832).contains(&height)
+                    || width % 32 != 0
+                    || height % 32 != 0
+                    || width * height > 832 * 480
+                    || !(17..=81).contains(&frames)
+                    || (frames - 1) % 4 != 0
+                    || !(1..=50).contains(&steps)
+                {
+                    return Err("Use dimensions in multiples of 32 with at most 832x480 pixels, 17 to 81 frames of form 4n+1, and 1 to 50 steps".into());
+                }
+                spec["steps"] = json!(steps);
+                spec["flow_shift"] = profile["flow_shift"].clone();
+                spec["guidance"] = profile["guidance"].clone();
+            }
+            let prepared = match path {
+                None => None,
+                Some(path) => {
+                    let owner = cli
+                        .owner
+                        .clone()
+                        .filter(|value| slug(value))
+                        .ok_or("Set --owner or FOXVID_OWNER to your Kaggle username")?;
+                    let source = image::read_source(&path)?;
+                    let prepared = image::normalize(&source, image::Layout { pad_to, background })?;
+                    check_aspect(&prepared.frame, width, height)?;
+                    spec["input"] = input::plan(&owner, &prepared);
+                    Some(prepared)
+                }
+            };
+            // Local request checks come first so they never depend on registry state.
+            spec["weights"] = json!(registered_weights(profile, &model, &device)?);
             submit(
                 state,
                 cli.owner,
-                json!({
-                    "kind": "generate", "model": model, "device": device, "prompt": prompt,
-                    "width": width, "height": height, "frames": frames, "steps": steps, "seed": seed,
-                    "fps": 16, "timeout_seconds": timeout_seconds,
-                    "flow_shift": profile["flow_shift"], "guidance": profile["guidance"],
-                    "weights": weights, "accelerator": profile["accelerator"],
-                    "adapter": profile["adapter"], "source": profile["source"],
-                    "upstream_revision": profile["revision"],
-                }),
+                spec,
                 dry_run,
                 cli.confirm_new_notebook,
-                None,
+                prepared.as_ref(),
             )?
         }
         Action::Status { job } => status(state, &read_job(state, &job)?, false)?,
@@ -405,7 +514,7 @@ mod tests {
 
     #[test]
     fn generation_requires_a_pinned_package_on_a_supported_device() {
-        let registry: Value = serde_json::from_str(MODEL).unwrap();
+        let registry: Value = serde_json::from_str(MODELS[0]).unwrap();
         let model = registry["id"].as_str().unwrap();
         let profile = model_profile(&registry, model, "gpu").unwrap();
         let mut candidate = profile.clone();
