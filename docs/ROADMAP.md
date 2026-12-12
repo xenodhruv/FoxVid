@@ -1,5 +1,7 @@
 # Roadmap
 
+**FV-016 · Keyframe control and warm batches live verified.** `generate --end/--keyframe` and `batch` rendered three clips of owner-approved anime stills in one job (notebook v13). Keyframes keep identity: start-only drifted off-model, start+end invented in-between motion, start+middle+end was best but its blink partly cross-fades. Warm clips take about 50 s after a 142 s cold load. [Evidence](BENCHMARKS.md#keyframe-control-and-warm-batch)
+
 **FV-014 · First LTX image-to-video clip delivered.** `generate --model ltx-video-2b-distilled --image` rendered a coherent 2 s clip from a synthetic keyframe on two T4s (notebook v12). Prompt adherence (no full blink, a stronger mouth motion than asked) and slight eye-detail drift remain. Real artwork waits on Kaggle's retention terms.
 
 **FV-012 · Private image transport live verified on CPU.** Kaggle does not preserve the dataset version pin. Mounted SHA-256 verification enforces the binding. LTX public redistribution stays blocked (see [Models](MODELS.md#publication-contract-for-neon)). TPU scheduling is a critical unresolved blocker under separate provider escalation.
@@ -14,14 +16,15 @@
 | Validate a usable T4 render profile | Live verified | Managed notebook v4 produced a coherent cat-and-garden clip at 832 × 480. Evidence covers one prompt and seed. The benchmark records attention, latent checks, phase timings and quota. |
 | Private image input transport | Live verified (CPU, synthetic) | Notebook v8 mounted a private per-job dataset, verified both files by SHA-256 and returned the report. Cleanup deleted the dataset, and the owner inventory confirmed it. Kaggle stored the attachment without its version pin. [Evidence](BENCHMARKS.md#private-image-transport) |
 | LTX-Video 2B distilled image-to-video | Live verified (T4 ×2, synthetic keyframe) | Notebook v12 animated a synthetic anime keyframe into a 49-frame 576 × 384 MP4 with stable identity, colours and visible motion. v10 and v11 failed on an offload setting and a decode OOM, both fixed. [Evidence](BENCHMARKS.md#first-ltx-image-to-video-clip) |
+| Keyframe conditioning and warm batch | Live verified (T4 ×2, 3 clips, owner-approved stills) | Notebook v13: first, first-last and three-keyframe clips, all inputs hash-verified, per-stage timings, partial-recovery path, dataset deleted. Quality not yet production. [Evidence](BENCHMARKS.md#keyframe-control-and-warm-batch) |
 | TPU allocation | Critical blocker | [The post-verification run stalled before execution](BENCHMARKS.md#post-verification-scheduled-control). Ask Kaggle to inspect scheduler placement before requesting another hardware test. |
 
 ## Proposed order for future contracts
 
 1. Clear the [LTX publication gates](MODELS.md#publication-contract-for-neon) or select an authorized distribution route. Keep Wan 2.2 TI2V 5B as the alternative.
 2. Confirm Kaggle's retention terms for deleted private datasets before using real artwork.
-3. Validate a single keyframe against the artwork benchmark. Evaluate first/last and intermediate anchors separately.
-4. Bound multi-clip jobs and measure warm throughput. Evaluate stronger models against the same quality and cost criteria.
+3. Test denser keyframes (every 12 frames) on LTX 2B with the same set. If the in-betweens still cross-fade, evaluate a stronger first/last-frame model (LTX-Video 13B or Wan 2.1 FLF2V 14B), which needs more than one 16 GB T4.
+4. Decode on the second T4 after T5 is freed to remove per-clip host transfers and restore `cuda:0` headroom.
 
 ## Optimization backlog
 

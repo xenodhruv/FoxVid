@@ -99,6 +99,38 @@ The retrieved MP4 is H.264 High, yuv420p, 576 × 384, 24 fps, 2.04 s, 49 decoded
 
 Earlier attempts: v10 failed at the second pass because upstream `offload_to_cpu` moved sampling to the CPU. v11 completed all 10 steps and ran out of memory in VAE decoding, about 230 MiB short. Each used about 4 minutes of GPU time.
 
+## Keyframe control and warm batch
+
+FV-016, managed notebook version 13, 12 December 2026, two Tesla T4, commit `b2b4377`, job submitted once. Input: three owner-approved, non-production anime stills of one character (start, eyes closed, closed-lip smile), 1672 × 941, explicitly padded to 1679 × 949 with `645060` (3-4 px per side) to reach the 736 × 416 output aspect, then Lanczos-resampled remotely. One identical prompt and seed 42 for all clips, 49 frames at 24 fps, native distilled recipe. All four input files were verified by SHA-256 in the worker.
+
+| Clip | Conditioning | Result after review of frames 0/12/24/36/48 and face crops |
+| --- | --- | --- |
+| 1 | start only | Clear motion but off-model: the head turns frontal, the face becomes generic with heavy blush and a third bow appears. Eyes close near frame 12; the asked-for smile never comes. Unusable. |
+| 2 | start + end (48) | On-model; both endpoints match the art. Between frames 16 and 32 it invents a bright open-mouth smile that is in neither keyframe, and the eyes never close. |
+| 3 | start + closed eyes (24) + end (48) | Best. On-model with stable colours and background; eyes close at the middle and open into the end smile. Around frame 16 the closing eye reads as a cross-fade (faint iris under the lid), and hair and ribbons barely move. Not yet production quality. |
+
+| Stage | Seconds |
+| --- | --- |
+| Input mount and verification | 12.2 |
+| Dependencies | 20.5 |
+| T5 load on `cuda:1` (parallel) / render models on `cuda:0` | 110.4 / 76.6 |
+| Model loading wall time (cold, once) | 141.6 |
+| Prompt encoding, 1 prompt + negative | 1.3 |
+
+| Per clip (01 / 02 / 03) | Seconds |
+| --- | --- |
+| Host-to-device restore of transformer and upsampler | 0 / 2.2 / 2.1 |
+| Conditioning preparation | 0.6–0.8 |
+| Denoising, both passes (second pass 960 × 512) | 24.7 / 25.5 / 32.0 |
+| Device-to-host park before decoding | 7.3 / 7.2 / 5.9 |
+| VAE decoding | 10.5 / 10.8 / 10.9 |
+| Export | 2.1 / 1.4 / 1.4 |
+| Clip total | 45.4 / 47.7 / 53.2 |
+
+The worker took 320.6 s for three clips (about 107 s per clip, against 212.1 s for FV-014's single clip at 576 × 384). Warm clips averaged 50.4 s; of that, about 55 % is denoising and about 40 % decoding and host transfers. Peak CUDA allocation was 14.23 GiB on `cuda:0` (14.43 GiB reserved of 15.6) and 11.80 GiB on `cuda:1`; peak host RSS 15.59 GiB. GPU quota went from 0.19 h to 0.28 h used. Submit-to-fetch time was not observed: the Kaggle OAuth login expired while waiting and Kaggle showed COMPLETE after renewal. Cleanup deleted `foxvid-input-fd37f2fe…` with evidence `provider_delete_then_denied_read_and_owner_inventory_absent`, and `datasets list --mine` listed none.
+
+Observations for optimization: the device-to-host park (6–7 s) costs more than the restore (about 2 s); decoding on the second T4 after T5 is freed would remove both. `cuda:0` headroom is about 1.2 GiB at this size, so larger frames or resolutions need that change first.
+
 ## LTX package CPU preflight
 
 FV-014, managed notebook version 9, 12 December 2026, Kaggle CPU, PyTorch 2.11.0+cpu. Package `dhruvxkaggle/foxvid-ltx-video-2b-0-9-8-distilled/pytorch/native-safetensors/1` (public, 15 files, 25,895,900,973 bytes). All 10 serving files matched `foxvid-publication.json` and the pinned upstream SHA-256 in [Models](MODELS.md). The mount was offline from the Hub. BF16 T5 encoding, FP32→BF16 loading of the 1,923,385,472-parameter transformer, VAE and upsampler, and conditioning preprocessing passed.

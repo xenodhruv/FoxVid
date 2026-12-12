@@ -18,7 +18,7 @@
       "code_revision": "50f0aef1297574a4b29acbdb874e3a363a6d5f2e",
       "supported": true,
       "kaggle_model": "dhruvxkaggle/foxvid-ltx-video-2b-0-9-8-distilled/pytorch/native-safetensors/1",
-      "status": "image-to-video live verified on 2x T4 (notebook v12, one synthetic keyframe, seed 42); quality tuning open"
+      "status": "image-to-video live verified on 2x T4: first frame (v12), first-last and keyframes in a warm 3-clip batch (v13); quality not yet production"
     },
     "tpu": {
       "adapter": "ltx-vidax",
