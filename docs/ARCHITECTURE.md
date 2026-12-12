@@ -37,6 +37,10 @@ For historical TPU jobs, `fetch` reads the exact notebook/version and checks the
 
 ## Proposed private image input
 
+Start with one optional PNG at frame zero plus prompt in the native LTX worker. Keep the job-ID and version receipt interfaces. Normalize one bounded still locally with a lightweight PNG codec, applying an explicit resize/pad policy and re-encoding RGB without metadata. Reject invalid dimensions, excessive decoded pixels, alpha without a specified background, and unsupported controls before upload. The attachment contains only `frame-000000.png` and a small manifest with size, frame index, strength and SHA-256. Keep the codec outside the Wan worker.
+
+Use a CPU-only synthetic PNG to prove dataset attachment, exact mounted hash, privacy, and error recovery before exposing new options or using real artwork. Keep dataset identity in job state. Model files and private job inputs use separate attachments. Add repeatable timed anchors only after the first-frame job works. Reject unavailable modes explicitly, including nonzero anchor indices on the current Vidax adapter.
+
 - Validate dimensions, decoded size, model-specific frame grid and ordered unique frame indices. Frame zero is the first image. The last timestamp is (frames − 1) / fps. Record normalized image hashes, transforms, indices and strengths. Never silently crop.
 - Persist creation intent and a random resource nonce before upload. Use a new private per-job dataset with sanitized filenames and stripped metadata. Never reuse a colliding slug. Bind authenticated owner, provider ID, version and inventory to the job. Require bounded readiness and private visibility before submission. Verify the mounted bytes before inference. Reject unverified attachment semantics.
 - Keep artwork, paths and secrets out of source, logs, public packages and output manifests. Check provider retention and prior-version exposure before accepting real artwork. Private deletion cannot guarantee historical erasure.

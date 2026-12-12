@@ -1,6 +1,6 @@
 # Roadmap
 
-**FV-009 · TPU scheduling remains blocked after identity verification.** The verified account submitted one bounded notebook-format run. Kaggle left it queued and acknowledged cancellation. Provider escalation is the next TPU task.
+**FV-011 · LTX feasibility recorded.** Native CUDA is the first candidate adapter. Public redistribution remains gated on component rights and Kaggle access terms. TPU scheduling is a critical unresolved blocker under separate provider escalation.
 
 | Mission | Status | Evidence or acceptance |
 | --- | --- | --- |
@@ -14,7 +14,7 @@
 
 ## Proposed order for future contracts
 
-1. Establish the [LTX-Video 2B 0.9.8 distilled candidate's](MODELS.md#image-conditioning-candidate) exact checkpoints, licensing, redistribution eligibility, accelerator compatibility and image-conditioning capabilities. Keep Wan 2.2 TI2V 5B as the alternative.
+1. Clear the [LTX publication gates](MODELS.md#publication-contract-for-neon) or select an authorized distribution route. Keep Wan 2.2 TI2V 5B as the alternative.
 2. Prove private image transfer, recovery and cleanup with synthetic input on CPU before using artwork.
 3. Validate a single keyframe against the artwork benchmark. Evaluate first/last and intermediate anchors separately.
 4. Bound multi-clip jobs and measure warm throughput. Evaluate stronger models against the same quality and cost criteria.
