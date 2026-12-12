@@ -86,8 +86,22 @@ class LtxPipelineTests(unittest.TestCase):
             spec = {"prompt": "A girl blinks.", "seed": 42, "width": 288, "height": 192,
                     "frames": 17, "fps": 24}
             cpu = torch.device("cpu")
-            images, marks, text, _stages = worker["run_ltx"](
-                spec, files, keyframe, cpu, cpu, torch.float32, torch.bfloat16)
+            from unittest.mock import patch
+            from ltx_video.pipelines.pipeline_ltx_video import LTXMultiScalePipeline
+
+            calls = []
+            original = LTXMultiScalePipeline.__call__
+
+            def spy(pipeline, *args, **kwargs):
+                calls.append(kwargs)
+                return original(pipeline, *args, **kwargs)
+
+            with patch.object(LTXMultiScalePipeline, "__call__", spy):
+                images, marks, text, _stages = worker["run_ltx"](
+                    spec, files, keyframe, cpu, cpu, torch.float32, torch.bfloat16)
+            # Upstream offload moves the second pass off the GPU (notebook v10 failure).
+            self.assertIs(calls[0]["offload_to_cpu"], False)
+            self.assertIs(calls[0]["enhance_prompt"], False)
             self.assertEqual(tuple(images.shape), (1, 3, 17, 192, 288))
             self.assertEqual(len(marks), 10)
             self.assertEqual(text["text_dtype"], "torch.bfloat16")

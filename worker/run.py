@@ -542,9 +542,10 @@ def run_ltx(spec, files, image_path, render_device, text_device, render_dtype, t
                 negative_prompt_embeds=negative_embeds, negative_prompt_attention_mask=negative_mask,
                 media_items=None, conditioning_items=conditioning, is_video=True,
                 vae_per_channel_normalize=True, image_cond_noise_scale=LTX_IMAGE_NOISE,
-                # Parks the FP32 transformer in host RAM after each pass so VAE decoding has
-                # the render T4 to itself; it is moved, not reloaded.
-                mixed_precision=False, offload_to_cpu=render_device.type == "cuda", device=render_device,
+                # Upstream offload moves the transformer to the CPU after the first pass and
+                # the second pass then follows it there (FV-014 notebook v10). T5 lives on the
+                # other T4, so the FP32 renderer, VAE and upsampler stay resident on cuda:0.
+                mixed_precision=False, offload_to_cpu=False, device=render_device,
                 enhance_prompt=False,
             ).images
             synchronize()
@@ -764,6 +765,9 @@ if __name__ == "__main__":
     spec = json.loads(JOB_SPEC_JSON)
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
                       HF_ENABLE_PARALLEL_LOADING="false")
+    if spec.get("adapter") == "ltx-native":
+        # Limits allocator fragmentation when VAE decoding follows sampling on one T4.
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     needs_environment = spec["kind"] == "preflight" or spec.get("adapter") in ("wan-diffusers", "ltx-native")
     if needs_environment and not os.environ.get("FOXVID_BASE_PYTHON"):
         sys.exit(run_in_worker_environment(__file__))
