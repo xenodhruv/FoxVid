@@ -83,6 +83,7 @@ impl Job {
         match self.kind.as_str() {
             "smoke" => ("smoke.json", r"^smoke\.json$"),
             "preflight" => ("preflight.json", r"^preflight\.json$"),
+            "tpu_probe" => ("probe.json", r"^probe\.json$"),
             _ => ("video.mp4", r"^(video\.mp4|manifest\.json)$"),
         }
     }
@@ -191,21 +192,28 @@ fn http_status(error: &dyn std::error::Error) -> Option<u16> {
     if message.contains("Permission 'kernels.get' was denied") {
         return Some(403);
     }
-    (message.contains("Authentication required to call the Kaggle API")
-        || message.contains("Invalid credentials!"))
-    .then_some(401)
+    None
+}
+
+fn needs_login(error: &dyn std::error::Error) -> bool {
+    let message = error.to_string();
+    message.contains("Authentication required to call the Kaggle API")
+        || message.contains("Invalid credentials!")
 }
 
 fn provider_error(
     error: Box<dyn std::error::Error>,
     operation: &str,
 ) -> Box<dyn std::error::Error> {
-    match http_status(error.as_ref()) {
-        Some(401) => JobError::boxed(
+    let status = http_status(error.as_ref());
+    if status == Some(401) || needs_login(error.as_ref()) {
+        return JobError::boxed(
             "kaggle_authentication_required",
-            "Kaggle authentication failed. Run `uvx --with six kaggle auth login` and retry.",
-            json!({"operation": operation, "http_status": 401}),
-        ),
+            "Kaggle authentication failed. Run `uvx --with six kaggle auth login --force` and reconcile pending submissions before retrying.",
+            json!({"operation": operation, "http_status": status}),
+        );
+    }
+    match status {
         Some(403) => JobError::boxed(
             "kaggle_access_denied",
             "Kaggle denied this operation. Check the signed-in account and its permissions.",
@@ -224,7 +232,9 @@ fn pull(state: &Path, owner: &str, kernel: &str) -> Result<NotebookRead> {
     let scratch = Scratch::new(state, owner)?;
     if let Err(error) = kaggle(&["kernels", "pull", kernel, "-p", path_str(&scratch.0)?, "-m"]) {
         return match http_status(error.as_ref()) {
-            Some(status @ (403 | 404)) => Ok(NotebookRead::Unavailable(status)),
+            Some(status @ (403 | 404)) if !needs_login(error.as_ref()) => {
+                Ok(NotebookRead::Unavailable(status))
+            }
             _ => Err(provider_error(error, "pull_notebook")),
         };
     }
@@ -490,7 +500,9 @@ pub(crate) fn status(state: &Path, job: &Job, logs: bool) -> Result<Value> {
     let reference = format!("{}/{version}", job.kernel);
     let mut result = json!({"job_id": job.job_id, "kernel": job.kernel, "version": version});
     if logs {
-        result["logs"] = json!(kaggle(&["kernels", "logs", &reference])?);
+        result["logs"] = json!(
+            kaggle(&["kernels", "logs", &reference]).map_err(|e| provider_error(e, "read_logs"))?
+        );
     } else {
         let run = remote_status(&reference)?;
         result["status"] = json!(run.status);
@@ -756,7 +768,8 @@ pub(crate) fn fetch(
         "--force",
         "--file-pattern",
         pattern,
-    ])?;
+    ])
+    .map_err(|e| provider_error(e, "fetch_output"))?;
     let required = if job.kind == "generate" {
         &[expected, "manifest.json"][..]
     } else {
@@ -764,6 +777,24 @@ pub(crate) fn fetch(
     };
     for name in required {
         require_artifact(job, &scratch.0.join(name), version)?;
+    }
+    // Only historical reports are supported. Provider completion says nothing about TPU availability.
+    let mut response = json!({"job_id": job.job_id, "kernel": job.kernel, "version": version, "artifacts_directory": dir});
+    if job.kind == "tpu_probe" {
+        let report: Value = serde_json::from_reader(File::open(scratch.0.join(expected))?)?;
+        if report["format"] != 1
+            || report["kind"] != job.kind
+            || report["job_id"] != job.job_id
+            || report["requested"] != job.spec["accelerator"]
+            || !report["status"].is_string()
+        {
+            return Err(job.error(
+                "invalid_probe_report",
+                "Probe report does not match this job",
+                json!({"version": version}),
+            ));
+        }
+        response["probe_status"] = report["status"].clone();
     }
     for name in required {
         fs::rename(scratch.0.join(name), dir.join(name))?;
@@ -785,9 +816,8 @@ pub(crate) fn fetch(
         }
         _ => artifact,
     };
-    Ok(
-        json!({"job_id": job.job_id, "kernel": job.kernel, "version": version, "output": result, "artifacts_directory": dir}),
-    )
+    response["output"] = json!(result);
+    Ok(response)
 }
 
 fn require_artifact(job: &Job, path: &Path, version: u32) -> Result<()> {

@@ -202,12 +202,41 @@ fn forbidden_reads_block_when_inventory_or_account_evidence_is_missing() {
         ("bad_pagination", "notebook_listing_incomplete"),
         ("list_denied", "kaggle_access_denied"),
         ("unauthenticated", "kaggle_authentication_required"),
+        ("expired", "kaggle_authentication_required"),
         ("wrong_owner", "kaggle_owner_mismatch"),
     ] {
         let result = fixture.call(mode, &["smoke", "--confirm-new-notebook"], false);
         assert_eq!(result["code"], code, "{mode}");
     }
     assert!(!fixture.0.join("remote/run.py").exists());
+}
+
+#[test]
+fn historical_probe_fetch_distinguishes_cpu_completion_and_preserves_prior_evidence() {
+    let fixture = KaggleFixture::new();
+    let dir = fixture.0.join("history/job-a");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("job.json"), r#"{"job_id":"job-a","kernel":"fixture-owner/foxvid","kind":"tpu_probe","spec":{"accelerator":"TpuV5E8"}}"#).unwrap();
+    fs::write(
+        dir.join("submitted"),
+        "Kernel version 5 successfully pushed.",
+    )
+    .unwrap();
+    let remote = fixture.0.join("remote/probe.json");
+    let report = r#"{"format":1,"job_id":"job-a","kind":"tpu_probe","requested":"TpuV5E8","status":"no_tpu_allocated"}"#;
+    fs::write(&remote, report).unwrap();
+    let args = ["fetch", "job-a"];
+    let result = fixture.call("history", &args, true);
+    assert_eq!(result["probe_status"], "no_tpu_allocated");
+    fs::write(remote, report.replace("job-a", "job-b")).unwrap();
+    assert_eq!(
+        fixture.call("history", &args, false)["code"],
+        "invalid_probe_report"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("artifacts/probe.json")).unwrap(),
+        report
+    );
 }
 
 #[test]
