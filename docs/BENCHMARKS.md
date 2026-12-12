@@ -93,3 +93,11 @@ Use private artwork and a stationary shot with a blink, breathing and slight hai
 The signed-in editor states that TPUs require identity verification. Verify eligibility separately from quota. Its only TPU choice during review was v5e-8. [Kaggle CLI 2.2.5](https://pypi.org/project/kaggle/2.2.5/) predates [the upstream fix](https://github.com/Kaggle/kaggle-cli/pull/1219). [SDK 0.1.39](https://pypi.org/project/kagglesdk/0.1.39/) does not replace the CLI serializer.
 
 [Public notebook v13](https://www.kaggle.com/code/stpeteishii/initialize-tpu-v5e-8-keras-over-jax-approach/log) requested TpuV5E8 and logged eight TpuDevice IDs from 0 through 7. [Public script v3](https://www.kaggle.com/code/maximmarkovbb/frida-tpu-embed-cache-human/log) also requested that shape and produced JAX TPU initialization warnings. Those warnings alone cannot establish computation. Neither run establishes current capacity. Ask [Kaggle support](https://www.kaggle.com/contact) to confirm eligibility and placement before another allocation.
+
+### Post-verification scheduled control
+
+On 12 December 2026, Kaggle account settings confirmed identity verification. The official CLI accepted one new version, v7, of the existing private notebook. An intercepted dry request and provider readback confirmed notebook format, TpuV5E8, no GPU or internet, and no Docker image override. The request carried no inputs, no embedded Kaggle image metadata, and a 300-second provider execution limit. The remote cell matched the retained source.
+
+The job stayed queued for about 15 minutes. The worker produced no logs or artifacts. We cancelled the queued version through Kaggle, which returned CANCEL_ACKNOWLEDGED and “Canceled by request.” No devices, computation, timings or memory measurements were observed. The displayed quota was 30.00 GPU and 20.00 TPU hours remaining both before submission and after cancellation. FoxVid confirmed the same notebook ready for reuse. The previous GPU version was still readable.
+
+The queue result leaves TPU entitlement and scheduler capacity unconfirmed. Send the version and submission window to [Kaggle Support](https://www.kaggle.com/contact) for placement investigation before spending another diagnostic run.

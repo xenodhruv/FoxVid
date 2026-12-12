@@ -33,6 +33,9 @@ fn main() {
             }
             let path = PathBuf::from(arg("-p"));
             fs::copy(remote.join("run.py"), path.join("run.py")).unwrap();
+            if remote.join("run.ipynb").is_file() {
+                fs::copy(remote.join("run.ipynb"), path.join("run.ipynb")).unwrap();
+            }
             fs::copy(
                 remote.join("metadata.json"),
                 path.join("kernel-metadata.json"),
@@ -78,6 +81,11 @@ fn main() {
                 metadata.replacen('{', "{\"id_no\":733,", 1)
             };
             fs::copy(path.join("run.py"), remote.join("run.py")).unwrap();
+            if path.join("run.ipynb").is_file() {
+                assert_eq!(arg("--accelerator"), "TpuV5E8");
+                assert_eq!(arg("--timeout"), "300");
+                fs::copy(path.join("run.ipynb"), remote.join("run.ipynb")).unwrap();
+            }
             fs::write(remote.join("metadata.json"), metadata).unwrap();
             if mode == "interrupted" {
                 eprintln!("Connection reset");

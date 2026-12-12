@@ -51,6 +51,27 @@ fn preflight_dry_run_pins_public_model_on_cpu_without_creating_state() {
 }
 
 #[test]
+fn tpu_diagnostic_preview_excludes_image_pins_and_model_sources() {
+    let state = state_path();
+    let result = cli(&state)
+        .args(["tpu-diagnostic", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let plan: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(plan["metadata"]["kernel_type"], "notebook");
+    assert_eq!(plan["metadata"]["enable_tpu"], true);
+    assert_eq!(plan["metadata"]["enable_gpu"], false);
+    assert_eq!(plan["metadata"]["enable_internet"], false);
+    assert!(plan["metadata"].get("docker_image").is_none());
+    assert!(plan["notebook"]["metadata"].get("kaggle").is_none());
+    assert_eq!(plan["metadata"]["model_sources"], serde_json::json!([]));
+    assert_eq!(plan["timeout_seconds"], 300);
+    assert_eq!(plan["job_spec"]["accelerator"], "TpuV5E8");
+    assert!(!state.exists());
+}
+
+#[test]
 fn generation_dry_run_reports_accelerator_and_execution_limit() {
     let state = state_path();
     let output = cli(&state)
@@ -88,6 +109,33 @@ fn generation_dry_run_reports_accelerator_and_execution_limit() {
     assert_eq!(result["metadata"]["enable_gpu"], true);
     assert_eq!(result["metadata"]["enable_tpu"], false);
     assert!(!state.exists());
+}
+
+#[test]
+fn diagnostic_reuses_existing_notebook_and_keeps_source_ownership() {
+    let fixture = KaggleFixture::new();
+    let mode = "normal";
+    fixture.call(mode, &["tpu-diagnostic", "--confirm-new-notebook"], false);
+    fixture.call(mode, &["smoke", "--confirm-new-notebook"], true);
+    assert_eq!(fixture.call(mode, &["tpu-diagnostic"], true)["version"], 2);
+    assert_eq!(
+        fixture.call(mode, &["notebook-check"], true)["status"],
+        "ready_to_reuse"
+    );
+    let path = fixture.0.join("remote/run.ipynb");
+    let mut notebook: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let source = notebook["cells"][0]["source"].as_str().unwrap();
+    notebook["cells"][0]["source"] =
+        serde_json::json!(source.split_inclusive('\n').collect::<Vec<_>>());
+    fs::write(&path, serde_json::to_vec(&notebook).unwrap()).unwrap();
+    fixture.call(mode, &["notebook-check"], true);
+    let source = &mut notebook["cells"][0]["source"];
+    source[1] = serde_json::json!("# changed\n");
+    fs::write(&path, serde_json::to_vec(&notebook).unwrap()).unwrap();
+    assert_eq!(
+        fixture.call(mode, &["notebook-check"], false)["code"],
+        "notebook_ownership_unverified"
+    );
 }
 
 #[test]

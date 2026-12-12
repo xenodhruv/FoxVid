@@ -41,6 +41,12 @@ enum Action {
     NotebookCheck,
     /// List model capabilities and verification status.
     Models,
+    /// Run the maintainer hardware check on an existing private notebook.
+    #[command(hide = true)]
+    TpuDiagnostic {
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Submit a private CPU transport test. No model weights are needed.
     Smoke {
         #[arg(long)]
@@ -209,6 +215,13 @@ fn run(cli: Cli) -> Result<Value> {
         Action::Doctor => json!({"provider": "kaggle", "quota": kaggle(&["quota"])?}),
         Action::NotebookCheck => notebook_check(state, cli.owner.as_deref())?,
         Action::Models => json!({"models": [registry]}),
+        Action::TpuDiagnostic { dry_run } => submit(
+            state,
+            cli.owner,
+            json!({"kind":"tpu_diagnostic","device":"tpu","accelerator":"TpuV5E8","timeout_seconds":300}),
+            dry_run,
+            false,
+        )?,
         Action::Smoke { dry_run } => submit(
             state,
             cli.owner,

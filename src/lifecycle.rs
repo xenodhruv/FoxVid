@@ -83,7 +83,7 @@ impl Job {
         match self.kind.as_str() {
             "smoke" => ("smoke.json", r"^smoke\.json$"),
             "preflight" => ("preflight.json", r"^preflight\.json$"),
-            "tpu_probe" => ("probe.json", r"^probe\.json$"),
+            "tpu_probe" | "tpu_diagnostic" => ("probe.json", r"^probe\.json$"),
             _ => ("video.mp4", r"^(video\.mp4|manifest\.json)$"),
         }
     }
@@ -171,6 +171,24 @@ struct RemoteNotebook {
     source: String,
 }
 
+fn diagnostic_cell(notebook: &str) -> Result<String> {
+    let document: Value = serde_json::from_str(notebook)?;
+    let cells = document["cells"]
+        .as_array()
+        .ok_or("Missing notebook cells")?;
+    if cells.len() != 1 || cells[0]["cell_type"] != "code" {
+        return Err("Expected one diagnostic code cell".into());
+    }
+    match &cells[0]["source"] {
+        Value::String(source) => Ok(source.clone()),
+        Value::Array(lines) => lines
+            .iter()
+            .map(|line| line.as_str().ok_or("Invalid cell source".into()))
+            .collect(),
+        _ => Err("Invalid cell source".into()),
+    }
+}
+
 fn http_status(error: &dyn std::error::Error) -> Option<u16> {
     let message = error.to_string();
     for (status, reason) in [
@@ -255,6 +273,11 @@ fn pull(state: &Path, owner: &str, kernel: &str) -> Result<NotebookRead> {
         })
         .ok_or("Invalid Kaggle code filename")?;
     let source = fs::read_to_string(scratch.0.join(name))?;
+    let source = if metadata["kernel_type"] == "notebook" {
+        diagnostic_cell(&source)?
+    } else {
+        source
+    };
     Ok(NotebookRead::Found(RemoteNotebook { id, source }))
 }
 
@@ -621,6 +644,7 @@ pub(crate) fn submit(
     let kernel = format!("{owner}/{NOTEBOOK}");
     spec["job_id"] = json!(job_id);
     let kind = spec["kind"].as_str().ok_or("Job kind missing")?;
+    let diagnostic = kind == "tpu_diagnostic";
     let timeout = match kind {
         "smoke" => 120,
         "preflight" => 3600,
@@ -633,16 +657,33 @@ pub(crate) fn submit(
         "id": kernel, "title": NOTEBOOK, "code_file": "run.py",
         "language": "python", "kernel_type": "script", "is_private": true,
         "enable_gpu": spec["device"] == "gpu", "enable_tpu": spec["device"] == "tpu",
-        "enable_internet": kind != "smoke",
+        "enable_internet": kind != "smoke" && !diagnostic,
         "model_sources": attachments("weights"),
         "kernel_sources": [],
         "dataset_sources": [],
     });
+    let notebook = diagnostic.then(|| {
+        let code = include_str!("../maintainers/tpu_editor_probe.py");
+        json!({
+            "nbformat":4, "nbformat_minor":4,
+            "metadata":{"kernelspec":{"display_name":"Python 3","language":"python","name":"python3"}},
+            "cells":[{"cell_type":"code","execution_count":null,"metadata":{},"outputs":[],
+                "source":format!("{MARKER}{job_id}\nDIAGNOSTIC_JOB = {job_id:?}\n{code}")}]
+        })
+    });
+    if diagnostic {
+        metadata["code_file"] = json!("run.ipynb");
+        metadata["kernel_type"] = json!("notebook");
+    }
     if dry_run {
-        return Ok(json!({
+        let mut preview = json!({
             "job_id": job_id, "kernel": kernel, "status": "prepared",
             "metadata": metadata, "job_spec": spec, "timeout_seconds": timeout,
-        }));
+        });
+        if let Some(notebook) = notebook {
+            preview["notebook"] = notebook;
+        }
+        return Ok(preview);
     }
 
     let _lock = owner_lock(state, &owner)?;
@@ -650,6 +691,8 @@ pub(crate) fn submit(
     let (notebook_id, expected_version) = discover(state, &owner, &kernel)?;
     if let Some(id) = notebook_id {
         metadata["id_no"] = json!(id);
+    } else if diagnostic {
+        return Err("TPU diagnostic requires an existing verified managed notebook".into());
     } else if !confirm_new {
         return Err(JobError::boxed(
             "notebook_creation_confirmation_required",
@@ -670,13 +713,17 @@ pub(crate) fn submit(
         serde_json::to_vec_pretty(&metadata)?,
     )?;
     let literal = serde_json::to_string(&serde_json::to_string(&job.spec)?)?;
-    write_synced(
-        &dir.join("run.py"),
-        &format!(
+    let source = if let Some(notebook) = notebook {
+        let body = notebook.to_string();
+        write_synced(&dir.join("run.ipynb"), &body)?;
+        diagnostic_cell(&body)?
+    } else {
+        format!(
             "{MARKER}{}\nJOB_SPEC_JSON = {literal}\n\n{WORKER}",
             job.job_id
-        ),
-    )?;
+        )
+    };
+    write_synced(&dir.join("run.py"), &source)?;
     write_synced(
         &dir.join("job.json"),
         &json!({"job_id": job.job_id, "kernel": job.kernel, "kind": job.kind, "spec": job.spec})
@@ -795,7 +842,7 @@ pub(crate) fn fetch(
     }
     // Only historical reports are supported. Provider completion says nothing about TPU availability.
     let mut response = json!({"job_id": job.job_id, "kernel": job.kernel, "version": version, "artifacts_directory": dir});
-    if job.kind == "tpu_probe" {
+    if job.kind == "tpu_probe" || job.kind == "tpu_diagnostic" {
         let report: Value = serde_json::from_reader(File::open(scratch.0.join(expected))?)?;
         if report["format"] != 1
             || report["kind"] != job.kind
@@ -907,7 +954,10 @@ fn remove_metadata(state: &Path, job: &Job, response: &mut Value) -> Result<()> 
     let path = job.dir(state).join("kernel-metadata.json");
     if path.is_file() {
         let meta: Value = serde_json::from_reader(File::open(&path)?)?;
-        if meta["id"] == job.kernel && meta["code_file"] == "run.py" {
+        if meta["id"] == job.kernel
+            && (meta["code_file"] == "run.py"
+                || (job.kind == "tpu_diagnostic" && meta["code_file"] == "run.ipynb"))
+        {
             fs::remove_file(path)?;
             response["metadata_removed"] = json!(true);
         }
@@ -952,6 +1002,9 @@ pub(crate) fn prune(state: &Path, job: &Job, confirm: bool) -> Result<Value> {
     if confirm {
         remove_metadata(state, job, &mut result)?;
         fs::remove_file(dir.join("run.py"))?;
+        if job.kind == "tpu_diagnostic" && dir.join("run.ipynb").is_file() {
+            fs::remove_file(dir.join("run.ipynb"))?;
+        }
     }
     Ok(result)
 }

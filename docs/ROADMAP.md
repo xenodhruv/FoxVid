@@ -1,6 +1,6 @@
 # Roadmap
 
-**FV-008 · Workspace cleanup and TPU recovery.** FV-006 merged in PR #1. FV-007 recorded the editor control. TPU access is a critical unresolved blocker pending eligibility confirmation.
+**FV-009 · TPU scheduling remains blocked after identity verification.** The verified account submitted one bounded notebook-format run. Kaggle left it queued and acknowledged cancellation. Provider escalation is the next TPU task.
 
 | Mission | Status | Evidence or acceptance |
 | --- | --- | --- |
@@ -10,7 +10,7 @@
 | Verify the mounted public package and promote it | Complete | Kaggle's Python failed at `ensurepip` in v1. V2 passed with the isolated worker installed through Kaggle's base pip. All 19 files matched the publication manifest, and the exact handle is in the registry. |
 | Retrieve the first GPU render | Live verified | Managed notebook v3 completed on T4. The worker ran all 12 denoising steps. FFmpeg independently decoded all 17 frames of the retrieved MP4. Timings, peak memory and quota are in the benchmark. |
 | Validate a usable T4 render profile | Live verified | Managed notebook v4 produced a coherent cat-and-garden clip at 832 × 480. Evidence covers one prompt and seed. The benchmark records attention, latent checks, phase timings and quota. |
-| TPU allocation | Critical blocker | [Three scheduled attempts and one editor control ran on CPU](BENCHMARKS.md#allocation-evidence). Confirm account eligibility with Kaggle before requesting a bounded hardware test. |
+| TPU allocation | Critical blocker | [The post-verification run stalled before execution](BENCHMARKS.md#post-verification-scheduled-control). Ask Kaggle to inspect scheduler placement before requesting another hardware test. |
 
 ## Proposed order for future contracts
 
