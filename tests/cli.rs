@@ -373,3 +373,296 @@ fn legacy_cleanup_cannot_record_a_listed_notebook_as_absent() {
         "user_confirmed"
     );
 }
+
+/// Synthetic 64x48 pattern: quadrants, a diagonal and a border. No real artwork.
+fn synthetic_png(path: &Path, alpha: bool) {
+    let (width, height) = (64u32, 48u32);
+    let channels = if alpha { 4 } else { 3 };
+    let mut data = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let border = x == 0 || y == 0 || x == width - 1 || y == height - 1;
+            let pixel = if border || x * height == y * width {
+                [0, 0, 0]
+            } else {
+                match (x < width / 2, y < height / 2) {
+                    (true, true) => [230, 40, 40],
+                    (false, true) => [40, 200, 60],
+                    (true, false) => [40, 80, 230],
+                    (false, false) => [250, 220, 40],
+                }
+            };
+            data.extend_from_slice(&pixel);
+            if alpha {
+                data.push(if x < 4 { 0 } else { 255 });
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(if alpha {
+        png::ColorType::Rgba
+    } else {
+        png::ColorType::Rgb
+    });
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .add_text_chunk("Author".into(), "private-artist".into())
+        .unwrap();
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&data).unwrap();
+    writer.finish().unwrap();
+    assert_eq!(data.len(), (width * height * channels) as usize);
+    fs::write(path, out).unwrap();
+}
+
+fn worker_report(fixture: &KaggleFixture, mode: &str, job: &str, tamper: bool) {
+    let spec: Value =
+        serde_json::from_slice(&fs::read(fixture.0.join(mode).join(job).join("job.json")).unwrap())
+            .unwrap();
+    let input = &spec["spec"]["input"];
+    let mut files = input["files"].clone();
+    if tamper {
+        files[0]["sha256"] = serde_json::json!("0".repeat(64));
+    }
+    let report = serde_json::json!({"status": "ok", "kind": "cpu-transport",
+        "input": {"verified": true, "nonce": input["nonce"], "files": files}});
+    fs::write(fixture.0.join("remote/smoke.json"), report.to_string()).unwrap();
+}
+
+#[test]
+fn image_validation_happens_before_any_provider_call() {
+    let state = state_path();
+    fs::create_dir(&state).unwrap();
+    let bad = state.join("bad.png");
+    fs::write(&bad, b"\x89PNG\r\n\x1a\ntruncated").unwrap();
+    let alpha = state.join("alpha.png");
+    synthetic_png(&alpha, true);
+    let big = state.join("big.png");
+    fs::write(&big, vec![0u8; 32 * 1024 * 1024 + 1]).unwrap();
+    for (path, extra, code) in [
+        (&bad, &[][..], "image_invalid"),
+        (&alpha, &[][..], "image_alpha_requires_background"),
+        (&big, &[][..], "image_too_large"),
+        (
+            &alpha,
+            &["--background", "ffffff", "--pad-to", "32x32"][..],
+            "image_exceeds_target",
+        ),
+    ] {
+        let output = cli(&state)
+            .args(["smoke", "--image"])
+            .arg(path)
+            .args(extra)
+            .output()
+            .unwrap();
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["code"], code);
+    }
+    let output = cli(&state)
+        .args([
+            "smoke",
+            "--dry-run",
+            "--background",
+            "ffffff",
+            "--pad-to",
+            "96x64",
+            "--image",
+        ])
+        .arg(&alpha)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let input = &plan["job_spec"]["input"];
+    let dataset = input["dataset"].as_str().unwrap();
+    assert!(dataset.starts_with("fixture-owner/foxvid-input-"));
+    assert_eq!(
+        plan["metadata"]["dataset_sources"],
+        serde_json::json!([format!("{dataset}/1")])
+    );
+    assert_eq!(plan["metadata"]["enable_internet"], false);
+    assert_eq!(plan["metadata"]["enable_gpu"], false);
+    assert_eq!(plan["metadata"]["model_sources"], serde_json::json!([]));
+    assert_eq!(plan["timeout_seconds"], 300);
+    assert_eq!(input["frames"][0]["width"], 96);
+    let ops: Vec<_> = input["frames"][0]["transforms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["op"].as_str().unwrap())
+        .collect();
+    assert_eq!(ops, ["alpha_composite", "pad"]);
+    assert!(
+        !plan.to_string().contains("alpha.png"),
+        "source path leaked into job spec"
+    );
+    assert!(!state.join("provider-must-not-run").exists());
+    let _ = fs::remove_dir_all(state);
+}
+
+#[test]
+fn private_input_round_trip_verifies_binding_and_cleans_only_its_dataset() {
+    let fixture = KaggleFixture::new();
+    let mode = "input";
+    let source = fixture.0.join("artwork.png");
+    synthetic_png(&source, false);
+    let original = fs::read(&source).unwrap();
+    let image = source.to_str().unwrap();
+    fixture.call(mode, &["smoke", "--confirm-new-notebook"], true);
+    let submitted = fixture.call(mode, &["smoke", "--image", image], true);
+    assert_eq!(submitted["version"], 2);
+    let job = submitted["job_id"].as_str().unwrap();
+    let dir = fixture.0.join(mode).join(job);
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(dir.join("dataset.json")).unwrap()).unwrap();
+    assert_eq!(receipt["private"], true);
+    assert_eq!(receipt["version"], 1);
+    assert_eq!(receipt["dataset_id"], 91);
+    // Uploaded bytes are metadata-free and the notebook source carries no pixels.
+    let uploaded = fs::read(fixture.0.join("remote/dataset/frame-000000.png")).unwrap();
+    assert!(!uploaded.windows(14).any(|w| w == b"private-artist"));
+    let notebook = fs::read_to_string(fixture.0.join("remote/run.py")).unwrap();
+    assert!(!notebook.contains("artwork.png") && !notebook.contains("IDAT"));
+
+    // Inputs are retained before a verified result is saved.
+    assert_eq!(
+        fixture.call(mode, &["cleanup", job], false)["code"],
+        "input_retained"
+    );
+    worker_report(&fixture, mode, job, true);
+    assert_eq!(
+        fixture.call(mode, &["fetch", job], false)["code"],
+        "input_unverified"
+    );
+    worker_report(&fixture, mode, job, false);
+    assert_eq!(
+        fixture.call(mode, &["fetch", job], true)["input_verified"],
+        true
+    );
+
+    let preview = fixture.call(mode, &["cleanup", job], true);
+    assert_eq!(preview["status"], "dry_run");
+    assert!(fixture.0.join("remote/dataset").is_dir());
+    let deleted = fixture.call(mode, &["cleanup", job, "--confirm"], true);
+    assert_eq!(deleted["status"], "deleted");
+    assert_eq!(deleted["evidence"], "provider_delete_then_404");
+    assert!(!dir.join("input").exists());
+    assert!(dir.join("dataset.json").is_file());
+    let again = fixture.call(mode, &["cleanup", job, "--confirm"], true);
+    assert_eq!(again["status"], "already_deleted");
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("remote/deletions")).unwrap(),
+        "1"
+    );
+    assert_eq!(fs::read(&source).unwrap(), original, "user artwork changed");
+}
+
+#[test]
+fn unsafe_or_ambiguous_datasets_are_never_attached_or_deleted() {
+    let fixture = KaggleFixture::new();
+    let source = fixture.0.join("art.png");
+    synthetic_png(&source, false);
+    let image = source.to_str().unwrap();
+    for (mode, code) in [
+        ("input_public", "dataset_not_private"),
+        ("input_version2", "dataset_version_mismatch"),
+        ("input_tamper", "dataset_hash_mismatch"),
+        ("input_collision", "dataset_collision"),
+        ("input_create_fails", "dataset_create_failed"),
+        ("input_interrupted", "dataset_creation_unconfirmed"),
+        ("input_wrong_url", "dataset_identity_mismatch"),
+        ("input_denied", "kaggle_access_denied"),
+        ("wrong_owner", "kaggle_owner_mismatch"),
+    ] {
+        let remote = fixture.0.join("remote");
+        let _ = fs::remove_dir_all(&remote);
+        fs::create_dir(&remote).unwrap();
+        fixture.call(
+            mode,
+            &["smoke", "--confirm-new-notebook"],
+            mode != "wrong_owner",
+        );
+        let error = fixture.call(mode, &["smoke", "--image", image], false);
+        assert_eq!(error["code"], code, "{mode}");
+        assert!(
+            !remote.join("pushed-metadata.json").exists(),
+            "{mode} pushed"
+        );
+        let Some(job) = error["details"]["job_id"].as_str() else {
+            continue;
+        };
+        assert!(
+            !fixture.0.join(mode).join(job).join("intent").exists(),
+            "{mode}"
+        );
+        // Without explicit discard, nothing is removed.
+        assert_eq!(
+            fixture.call(mode, &["cleanup", job, "--confirm"], false)["code"],
+            "input_retained"
+        );
+        let discard = ["cleanup", job, "--confirm", "--discard-input"];
+        match mode {
+            "input_interrupted" | "input_public" => {
+                // Recovered by nonce and hashes, then deleted.
+                assert_eq!(fixture.call(mode, &discard, true)["status"], "deleted");
+            }
+            "input_collision" | "input_wrong_url" => {
+                assert_eq!(
+                    fixture.call(mode, &discard, false)["code"],
+                    "dataset_quarantined"
+                );
+            }
+            "input_create_fails" => {
+                assert_eq!(
+                    fixture.call(mode, &discard, false)["code"],
+                    "dataset_creation_pending"
+                );
+            }
+            "input_denied" => {
+                assert_eq!(
+                    fixture.call(mode, &discard, false)["code"],
+                    "kaggle_access_denied"
+                );
+                assert!(remote.join("dataset").is_dir());
+            }
+            _ => {
+                assert_eq!(fixture.call(mode, &discard, false)["code"], code, "{mode}");
+                assert!(remote.join("dataset").is_dir(), "{mode} deleted");
+            }
+        }
+    }
+}
+
+#[test]
+fn rejected_attachment_and_lagging_reads_keep_the_input() {
+    let fixture = KaggleFixture::new();
+    let source = fixture.0.join("art.png");
+    synthetic_png(&source, false);
+    let image = source.to_str().unwrap();
+    let mode = "input_invalid_source";
+    fixture.call(mode, &["smoke", "--confirm-new-notebook"], true);
+    let error = fixture.call(mode, &["smoke", "--image", image], false);
+    assert_eq!(error["code"], "input_not_attached");
+    let job = error["details"]["job_id"].as_str().unwrap();
+    // The version exists, so it is recorded and the input is kept until discarded.
+    assert!(fixture.0.join(mode).join(job).join("submitted").is_file());
+    assert_eq!(
+        fixture.call(mode, &["cleanup", job, "--confirm"], false)["code"],
+        "input_retained"
+    );
+    // A ready status followed by a 404 metadata read is never absence.
+    fs::write(fixture.0.join("remote/metadata-404"), "").unwrap();
+    let discard = ["cleanup", job, "--confirm", "--discard-input"];
+    assert_eq!(
+        fixture.call(mode, &discard, false)["code"],
+        "dataset_unverified"
+    );
+    assert!(fixture.0.join("remote/dataset").is_dir());
+    fs::remove_file(fixture.0.join("remote/metadata-404")).unwrap();
+    assert_eq!(fixture.call(mode, &discard, true)["status"], "deleted");
+}

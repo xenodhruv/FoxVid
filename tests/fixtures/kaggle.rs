@@ -5,6 +5,11 @@ fn denied() -> ! {
     process::exit(1);
 }
 
+fn not_found() -> ! {
+    eprintln!("404 Client Error: Not Found for url: https://api.kaggle.com/v1/fixture");
+    process::exit(1);
+}
+
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
     let mode = env::var("FOXVID_FIXTURE_MODE").unwrap();
@@ -64,9 +69,92 @@ fn main() {
                 }
             }
         }
+        ("datasets", "create") => {
+            let source = PathBuf::from(arg("-p"));
+            let meta = fs::read_to_string(source.join("dataset-metadata.json")).unwrap();
+            assert!(!args.iter().any(|a| a == "--public" || a == "-u"));
+            assert!(meta.contains("copyright-authors"));
+            let dataset = remote.join("dataset");
+            match mode.as_str() {
+                "input_collision" => {
+                    println!("Dataset creation error: The requested slug is already in use by a dataset.");
+                    return;
+                }
+                "input_create_fails" => {
+                    println!("Dataset creation error: quota");
+                    return;
+                }
+                _ => {}
+            }
+            fs::create_dir(&dataset).unwrap();
+            fs::write(remote.join("dataset.id"), &meta).unwrap();
+            for entry in fs::read_dir(&source).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name() != "dataset-metadata.json" {
+                    fs::copy(entry.path(), dataset.join(entry.file_name())).unwrap();
+                }
+            }
+            if mode == "input_interrupted" {
+                eprintln!("Connection reset");
+                process::exit(1);
+            }
+            let id = meta.split("\"id\": \"").nth(1).unwrap().split('"').next().unwrap();
+            let id = if mode == "input_wrong_url" { "fixture-owner/elsewhere" } else { id };
+            println!("Your private Dataset is being created. Please check progress at https://www.kaggle.com/datasets/{id}");
+        }
+        ("datasets", "status") => {
+            if mode == "input_denied" && remote.join("dataset.id").exists() {
+                denied();
+            }
+            if !remote.join("dataset").is_dir() {
+                not_found();
+            }
+            if args.iter().any(|a| a == "--format") {
+                let version = if mode == "input_version2" { 2 } else { 1 };
+                println!("{{\"status\": \"ready\", \"current_version_number\": {version}}}");
+            } else {
+                println!("ready");
+            }
+        }
+        ("datasets", "metadata") => {
+            if remote.join("metadata-404").exists() {
+                not_found();
+            }
+            let meta = fs::read_to_string(remote.join("dataset.id")).unwrap();
+            let id = meta.split("\"id\": \"").nth(1).unwrap().split('"').next().unwrap();
+            let (owner, slug) = id.split_once('/').unwrap();
+            let private = mode != "input_public";
+            let info = format!(
+                "{{\"info\": {{\"datasetId\": 91, \"datasetSlug\": \"{slug}\", \"ownerUser\": \"{owner}\", \"isPrivate\": {private}}}}}"
+            );
+            fs::write(PathBuf::from(arg("-p")).join("dataset-metadata.json"), info).unwrap();
+        }
+        ("datasets", "download") => {
+            assert!(args[2].ends_with("/1"));
+            let target = PathBuf::from(arg("-p"));
+            for entry in fs::read_dir(remote.join("dataset")).unwrap() {
+                let entry = entry.unwrap();
+                fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+            }
+            if mode == "input_tamper" {
+                fs::write(target.join("frame-000000.png"), b"tampered").unwrap();
+            }
+        }
+        ("datasets", "delete") => {
+            assert!(args.iter().any(|a| a == "--yes"));
+            fs::remove_dir_all(remote.join("dataset")).unwrap();
+            fs::write(remote.join("deletions"), "1").unwrap();
+            println!("Dataset \"{}\" deleted successfully.", args[2]);
+        }
         ("kernels", "push") => {
             let path = PathBuf::from(arg("-p"));
             let metadata = fs::read_to_string(path.join("kernel-metadata.json")).unwrap();
+            let attaches_input = metadata.contains("foxvid-input-");
+            if attaches_input {
+                assert!(remote.join("dataset").is_dir(), "push before dataset creation");
+                assert!(metadata.contains("/1\""), "unpinned dataset attachment");
+                fs::write(remote.join("pushed-metadata.json"), &metadata).unwrap();
+            }
             let updated = remote.join("run.py").exists();
             let version = if updated {
                 assert!(metadata.contains("\"id_no\": 733"));
@@ -91,15 +179,23 @@ fn main() {
                 eprintln!("Connection reset");
                 process::exit(1);
             }
+            if mode == "input_invalid_source" && attaches_input {
+                println!("The following are not valid dataset sources and could not be added to the kernel: ['x']");
+            }
             println!("Kernel version {version} successfully pushed.");
         }
         ("kernels", "status") => {
             println!("{} has status \"KernelWorkerStatus.COMPLETE\"", args[2]);
         }
         ("kernels", "output") => {
-            assert_eq!(args[2], "fixture-owner/foxvid/5");
-            assert_eq!(arg("--file-pattern"), r"^probe\.json$");
-            fs::copy(remote.join("probe.json"), PathBuf::from(arg("-p")).join("probe.json")).unwrap();
+            let name = if arg("--file-pattern") == r"^probe\.json$" {
+                assert_eq!(args[2], "fixture-owner/foxvid/5");
+                "probe.json"
+            } else {
+                assert_eq!(arg("--file-pattern"), r"^smoke\.json$");
+                "smoke.json"
+            };
+            fs::copy(remote.join(name), PathBuf::from(arg("-p")).join(name)).unwrap();
         }
         ("kernels", "logs") => {
             assert_eq!(args[2], "fixture-owner/foxvid/2");

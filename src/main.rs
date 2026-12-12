@@ -7,6 +7,8 @@ use std::{
     time::Duration,
 };
 
+mod image;
+mod input;
 mod lifecycle;
 use lifecycle::{JobError, cleanup, fetch, notebook_check, read_job, status, submit};
 
@@ -49,6 +51,16 @@ enum Action {
     },
     /// Submit a private CPU transport test. No model weights are needed.
     Smoke {
+        /// Transfer one PNG through a temporary private dataset and verify its bytes remotely.
+        /// This tests transport only. It does not animate the image.
+        #[arg(long)]
+        image: Option<PathBuf>,
+        /// Pad the image to WIDTHxHEIGHT. The image is never cropped or scaled.
+        #[arg(long, requires = "image", value_parser = image::parse_size)]
+        pad_to: Option<(u32, u32)>,
+        /// Hex color used for padding and for compositing transparent pixels.
+        #[arg(long, requires = "image", value_parser = image::parse_color)]
+        background: Option<[u8; 3]>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -117,8 +129,11 @@ enum Action {
         /// Confirm that a legacy preflight bundle is no longer needed.
         #[arg(long)]
         discard_bundle: bool,
+        /// Delete a job's private input dataset without a verified saved result.
+        #[arg(long)]
+        discard_input: bool,
         /// Record a legacy notebook as absent after confirming in the Kaggle browser.
-        #[arg(long, conflicts_with_all = ["confirm", "discard_bundle"])]
+        #[arg(long, conflicts_with_all = ["confirm", "discard_bundle", "discard_input"])]
         acknowledge_absent: bool,
     },
 }
@@ -221,14 +236,37 @@ fn run(cli: Cli) -> Result<Value> {
             json!({"kind":"tpu_diagnostic","device":"tpu","accelerator":"TpuV5E8","timeout_seconds":300}),
             dry_run,
             false,
+            None,
         )?,
-        Action::Smoke { dry_run } => submit(
-            state,
-            cli.owner,
-            json!({"kind": "smoke", "device": "cpu"}),
+        Action::Smoke {
+            image: path,
+            pad_to,
+            background,
             dry_run,
-            cli.confirm_new_notebook,
-        )?,
+        } => {
+            let mut spec = json!({"kind": "smoke", "device": "cpu"});
+            let owner = cli.owner.clone().filter(|value| slug(value));
+            let prepared = match (&path, &owner) {
+                (Some(_), None) => {
+                    return Err("Set --owner or FOXVID_OWNER to your Kaggle username".into());
+                }
+                (Some(path), Some(owner)) => {
+                    let source = image::read_source(path)?;
+                    let prepared = image::normalize(&source, image::Layout { pad_to, background })?;
+                    spec["input"] = input::plan(owner, &prepared);
+                    Some(prepared)
+                }
+                _ => None,
+            };
+            submit(
+                state,
+                cli.owner,
+                spec,
+                dry_run,
+                cli.confirm_new_notebook,
+                prepared.as_ref(),
+            )?
+        }
         Action::Preflight {
             model,
             weights,
@@ -248,6 +286,7 @@ fn run(cli: Cli) -> Result<Value> {
                 }),
                 dry_run,
                 cli.confirm_new_notebook,
+                None,
             )?
         }
         Action::Generate {
@@ -292,6 +331,7 @@ fn run(cli: Cli) -> Result<Value> {
                 }),
                 dry_run,
                 cli.confirm_new_notebook,
+                None,
             )?
         }
         Action::Status { job } => status(state, &read_job(state, &job)?, false)?,
@@ -319,12 +359,14 @@ fn run(cli: Cli) -> Result<Value> {
             job,
             confirm,
             discard_bundle,
+            discard_input,
             acknowledge_absent,
         } => cleanup(
             state,
             &read_job(state, &job)?,
             confirm,
             discard_bundle,
+            discard_input,
             acknowledge_absent,
         )?,
     };

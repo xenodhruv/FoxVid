@@ -355,12 +355,45 @@ def render_gpu(spec, output):
     return timings, memory, runtime
 
 
+def verify_input(expected, root=Path("/kaggle/input")):
+    """Find this job's private input mount by nonce and verify every byte."""
+    candidates = []
+    for directory, subdirectories, files in os.walk(root):
+        if len(Path(directory).relative_to(root).parts) >= 4:
+            subdirectories.clear()
+        if "foxvid-input.json" in files:
+            try:
+                manifest = json.loads((Path(directory) / "foxvid-input.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if manifest.get("nonce") == expected["nonce"]:
+                candidates.append(Path(directory))
+    if len(candidates) != 1:
+        raise RuntimeError(f"Expected one mounted FoxVid input, found {len(candidates)}")
+    mount = candidates[0]
+    wanted = {item["name"]: item for item in expected["files"]}
+    present = sorted(entry.name for entry in mount.iterdir())
+    if present != sorted(wanted):
+        raise RuntimeError("Mounted input inventory differs from the job binding")
+    verified = []
+    for name, item in wanted.items():
+        data = (mount / name).read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if len(data) != item["bytes"] or digest != item["sha256"]:
+            raise RuntimeError(f"Mounted input {name} does not match its recorded SHA-256")
+        verified.append({"name": name, "bytes": len(data), "sha256": digest})
+    print(f"Verified {len(verified)} mounted input files.", flush=True)
+    return {"verified": True, "nonce": expected["nonce"], "mount": str(mount.relative_to(root)),
+            "files": verified}
+
+
 def main(spec, work_dir):
     work_dir.mkdir(parents=True, exist_ok=True)
     if spec["kind"] == "smoke":
-        (work_dir / "smoke.json").write_text(
-            json.dumps({"status": "ok", "kind": "cpu-transport"}), encoding="utf-8"
-        )
+        report = {"status": "ok", "kind": "cpu-transport"}
+        if spec.get("input"):
+            report["input"] = verify_input(spec["input"])
+        (work_dir / "smoke.json").write_text(json.dumps(report), encoding="utf-8")
         print("FoxVid transport smoke passed.", flush=True)
         return
 

@@ -69,3 +69,42 @@ class WanMemoryTests(unittest.TestCase):
         self.assertIsNone(diffusers.WanPipeline.call_args.kwargs["tokenizer"])
         self.assertEqual(diffusers.AutoencoderKLWan.from_pretrained.call_args.kwargs["torch_dtype"], "fp32")
         self.assertEqual(diffusers.WanTransformer3DModel.from_pretrained.call_args.kwargs["torch_dtype"], "fp16")
+
+
+class InputVerificationTests(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import json
+        import tempfile
+        self.worker = runpy.run_path(str(Path(__file__).resolve().parents[1] / "worker/run.py"))
+        self.root = Path(tempfile.mkdtemp())
+        mount = self.root / "datasets" / "owner" / "foxvid-input-abc"
+        mount.mkdir(parents=True)
+        frame = b"synthetic frame"
+        manifest = json.dumps({"nonce": "n1"}).encode()
+        (mount / "frame-000000.png").write_bytes(frame)
+        (mount / "foxvid-input.json").write_bytes(manifest)
+        self.mount = mount
+        self.expected = {"nonce": "n1", "files": [
+            {"name": "frame-000000.png", "bytes": len(frame), "sha256": hashlib.sha256(frame).hexdigest()},
+            {"name": "foxvid-input.json", "bytes": len(manifest), "sha256": hashlib.sha256(manifest).hexdigest()},
+        ]}
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.root)
+
+    def test_mounted_bytes_are_verified_by_nonce_and_hash(self):
+        report = self.worker["verify_input"](self.expected, self.root)
+        self.assertTrue(report["verified"])
+        self.assertEqual([f["sha256"] for f in report["files"]], [f["sha256"] for f in self.expected["files"]])
+
+    def test_wrong_hash_extra_file_and_missing_mount_fail(self):
+        (self.mount / "frame-000000.png").write_bytes(b"altered frame!!")
+        with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+            self.worker["verify_input"](self.expected, self.root)
+        (self.mount / "extra.txt").write_text("x")
+        with self.assertRaisesRegex(RuntimeError, "inventory"):
+            self.worker["verify_input"](self.expected, self.root)
+        with self.assertRaisesRegex(RuntimeError, "found 0"):
+            self.worker["verify_input"](dict(self.expected, nonce="other"), self.root)

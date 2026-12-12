@@ -1,4 +1,4 @@
-use crate::{Result, WORKER, kaggle, slug};
+use crate::{Result, WORKER, image::Prepared, input, kaggle, slug};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -48,7 +48,7 @@ pub(crate) struct Job {
     pub(crate) kernel: String,
     pub(crate) job_id: String,
     pub(crate) kind: String,
-    spec: Value,
+    pub(crate) spec: Value,
 }
 
 impl Job {
@@ -60,7 +60,7 @@ impl Job {
         self.kernel.split_once('/').expect("validated kernel").0
     }
 
-    fn dir(&self, state: &Path) -> PathBuf {
+    pub(crate) fn dir(&self, state: &Path) -> PathBuf {
         state.join(&self.job_id)
     }
 
@@ -149,10 +149,10 @@ fn owner_lock(state: &Path, owner: &str) -> Result<File> {
 }
 
 // Never claim a pre-existing directory, even after an interrupted operation.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
-    fn new(state: &Path, owner: &str) -> Result<Self> {
+    pub(crate) fn new(state: &Path, owner: &str) -> Result<Self> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let dir = state.join(format!(".{owner}.{}.{nonce}.probe", std::process::id()));
         fs::create_dir(&dir)?;
@@ -189,7 +189,7 @@ fn diagnostic_cell(notebook: &str) -> Result<String> {
     }
 }
 
-fn http_status(error: &dyn std::error::Error) -> Option<u16> {
+pub(crate) fn http_status(error: &dyn std::error::Error) -> Option<u16> {
     let message = error.to_string();
     for (status, reason) in [
         (401, "Unauthorized"),
@@ -211,13 +211,13 @@ fn http_status(error: &dyn std::error::Error) -> Option<u16> {
     None
 }
 
-fn needs_login(error: &dyn std::error::Error) -> bool {
+pub(crate) fn needs_login(error: &dyn std::error::Error) -> bool {
     let message = error.to_string();
     message.contains("Authentication required to call the Kaggle API")
         || message.contains("Invalid credentials!")
 }
 
-fn provider_error(
+pub(crate) fn provider_error(
     error: Box<dyn std::error::Error>,
     operation: &str,
 ) -> Box<dyn std::error::Error> {
@@ -293,7 +293,7 @@ fn pull_version(state: &Path, owner: &str, reference: &str) -> Result<Option<Rem
     }
 }
 
-fn require_authenticated_owner(owner: &str) -> Result<()> {
+pub(crate) fn require_authenticated_owner(owner: &str) -> Result<()> {
     let config = kaggle(&["config", "view"])
         .map_err(|error| provider_error(error, "check_authenticated_owner"))?;
     let field = |name: &str| {
@@ -385,7 +385,7 @@ fn owned_notebooks(owner: &str) -> Result<HashSet<String>> {
     }
 }
 
-fn path_str(path: &Path) -> Result<&str> {
+pub(crate) fn path_str(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| "FoxVid paths must be valid Unicode".into())
 }
@@ -437,7 +437,7 @@ fn save_submission(state: &Path, job: &Job, output: &str) -> Result<()> {
     Ok(())
 }
 
-fn write_synced(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn write_synced(path: &Path, content: &str) -> Result<()> {
     let mut file = File::create(path)?;
     file.write_all(content.as_bytes())?;
     file.sync_all()?;
@@ -635,6 +635,7 @@ pub(crate) fn submit(
     mut spec: Value,
     dry_run: bool,
     confirm_new: bool,
+    image: Option<&Prepared>,
 ) -> Result<Value> {
     let owner = owner
         .filter(|value| slug(value))
@@ -645,7 +646,11 @@ pub(crate) fn submit(
     spec["job_id"] = json!(job_id);
     let kind = spec["kind"].as_str().ok_or("Job kind missing")?;
     let diagnostic = kind == "tpu_diagnostic";
+    if image.is_some() != spec["input"].is_object() || (image.is_some() && kind != "smoke") {
+        return Err("Image input is only supported by the CPU transport smoke".into());
+    }
     let timeout = match kind {
+        "smoke" if image.is_some() => 300,
         "smoke" => 120,
         "preflight" => 3600,
         _ => spec["timeout_seconds"]
@@ -660,7 +665,7 @@ pub(crate) fn submit(
         "enable_internet": kind != "smoke" && !diagnostic,
         "model_sources": attachments("weights"),
         "kernel_sources": [],
-        "dataset_sources": [],
+        "dataset_sources": spec["input"]["attachment"].as_str().into_iter().collect::<Vec<_>>(),
     });
     let notebook = diagnostic.then(|| {
         let code = include_str!("../maintainers/tpu_editor_probe.py");
@@ -729,6 +734,23 @@ pub(crate) fn submit(
         &json!({"job_id": job.job_id, "kernel": job.kernel, "kind": job.kind, "spec": job.spec})
             .to_string(),
     )?;
+    if let Some(image) = image {
+        // Keep the job ID on every failure so the dataset can be reconciled.
+        input::create(state, &job, &owner, image).map_err(|error| {
+            let mut tagged = error.downcast::<JobError>().unwrap_or_else(|other| {
+                Box::new(JobError {
+                    code: "input_staging_failed",
+                    message: other.to_string(),
+                    details: Value::Null,
+                })
+            });
+            if !tagged.details.is_object() {
+                tagged.details = json!({"provider": tagged.details});
+            }
+            tagged.details["job_id"] = json!(job.job_id);
+            tagged as Box<dyn std::error::Error>
+        })?;
+    }
     write_synced(&dir.join("intent"), &expected_version.to_string())?;
 
     let timeout = timeout.to_string();
@@ -753,6 +775,13 @@ pub(crate) fn submit(
         )
     })?;
     save_submission(state, &job, &response)?;
+    if response.contains("not valid dataset sources") {
+        return Err(job.error(
+            "input_not_attached",
+            format!("Kaggle created version {version} but rejected the input attachment. The run will fail without it. Let it end, then discard the input."),
+            json!({"output": response}),
+        ));
+    }
     Ok(
         json!({"job_id": job.job_id, "kernel": job.kernel, "version": version, "status": "submitted", "provider_output": response}),
     )
@@ -857,6 +886,15 @@ pub(crate) fn fetch(
             ));
         }
         response["probe_status"] = report["status"].clone();
+    }
+    if job.kind == "smoke" && job.spec["input"].is_object() {
+        let report: Value = serde_json::from_reader(File::open(scratch.0.join(expected))?)?;
+        input::check_report(job, &report)?;
+        input::record_verified(state, job)?;
+        response["input_verified"] = json!(true);
+        response["next"] = json!(
+            "Preview deletion of the temporary input dataset with foxvid cleanup JOB, then add --confirm."
+        );
     }
     if job.kind == "preflight" && !job.legacy() {
         let report: Value = serde_json::from_reader(File::open(scratch.0.join(expected))?)?;
@@ -1009,6 +1047,57 @@ pub(crate) fn prune(state: &Path, job: &Job, confirm: bool) -> Result<Value> {
     Ok(result)
 }
 
+// Caller holds the owner lock. Inputs stay while a run is active or its result
+// is unsaved, unless the caller explicitly discards them.
+fn cleanup_input(state: &Path, job: &Job, confirm: bool, discard: bool) -> Result<Value> {
+    let dir = job.dir(state);
+    if dir.join("dataset-deleted").is_file() {
+        return input::cleanup(state, job, job.owner(), "recorded", confirm);
+    }
+    require_authenticated_owner(job.owner())?;
+    let retained = |reason: &str| {
+        job.error(
+            "input_retained",
+            format!("{reason} Fetch the result first, or pass --discard-input to delete the input anyway."),
+            Value::Null,
+        )
+    };
+    // An abandoned push may still surface. Recover it by exact source first.
+    let mut submission = read_submission(state, job)?;
+    if submission.is_none() && dir.join("abandoned-intent").is_file() {
+        submission = match recover(state, job) {
+            Ok(version) => Some(version),
+            Err(error) => match error.downcast::<JobError>() {
+                Ok(known) if known.code == "submission_unconfirmed" => None,
+                Ok(known) => return Err(known),
+                Err(other) => return Err(other),
+            },
+        };
+    }
+    let resolution = match submission {
+        Some(version) => {
+            let run = ensure_idle(job, &format!("{}/{version}", job.kernel))?;
+            let saved = dir.join("input-verified").is_file();
+            match (run.status.as_str(), saved, discard) {
+                ("complete", true, _) => "retrieved_and_verified".to_owned(),
+                (status, _, true) => format!("discarded_after_{status}"),
+                (status, _, false) => {
+                    return Err(retained(&format!(
+                        "The job ended as {status} without a verified saved result."
+                    )));
+                }
+            }
+        }
+        None if !discard => return Err(retained("The job was never confirmed on Kaggle.")),
+        None if dir.join("abandoned-intent").is_file() => {
+            ensure_idle(job, &job.kernel)?;
+            "discarded_abandoned_submission".to_owned()
+        }
+        None => "discarded_unsubmitted".to_owned(),
+    };
+    input::cleanup(state, job, job.owner(), &resolution, confirm)
+}
+
 fn require_artifact(job: &Job, path: &Path, version: u32) -> Result<()> {
     if !usable_file(path)? {
         return Err(job.error(
@@ -1036,10 +1125,20 @@ pub(crate) fn cleanup(
     job: &Job,
     confirm: bool,
     discard_bundle: bool,
+    discard_input: bool,
     acknowledge_absent: bool,
 ) -> Result<Value> {
     let _lock = owner_lock(state, job.owner())?;
     let dir = job.dir(state);
+    let unresolved = read_submission(state, job)?.is_none() && intent(state, job)?.is_some();
+    if job.spec["input"].is_object() && !unresolved {
+        return cleanup_input(state, job, confirm, discard_input);
+    }
+    if discard_input {
+        return Err(
+            "--discard-input applies only to a job with a resolved private input dataset".into(),
+        );
+    }
     let absence = dir.join("cleanup-absence");
     let absent = |evidence: &str| {
         json!({

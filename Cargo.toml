@@ -6,5 +6,7 @@ description = "Agent-friendly remote video generation for personal experiments"
 
 [dependencies]
 clap = { version = "4.6", features = ["derive", "env"] }
+png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
