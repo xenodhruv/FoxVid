@@ -63,6 +63,8 @@ The manifest separates input verification, dependency install, T5 loading, rende
 
 ## Workspace retention
 
+The proposed H3 adapter reuses the worker's private image mount and the managed notebook lifecycle. A pinned ComfyUI engine can run exclusively inside the remote worker on loopback and receive a reviewed API graph from Python. FoxVid remains the only caller-facing interface. The maintainer prototype validates attached files, binds only typed prompt, seed and staged frame slots, submits once to the local engine, and retrieves the exact output node's MP4. Production integration needs a vetted graph and a worker-owned process group with teardown on deadline. No browser UI, forwarding, downloadable nodes, or Hub fallback are required. Keep engine and checkpoint revisions in the job receipt and leave the H3 registry route disabled until qualification.
+
 State defaults to `.foxvid` under the current directory. Scratch directories are unique per operation and removed on normal return, including handled failures. A hard kill may leave scratch behind. Inspect stale directories before removing them. Set one absolute `FOXVID_STATE_DIR` for all clients of one account. Locks coordinate only processes sharing that directory. Serialize other writers externally, especially during first creation.
 
 Fetch validates required files and applicable job IDs before publishing. A custom output replaces the default artifact destination for that retrieval. Identical files support replay. Different existing files block publication. Keep the manifest with the job. Successful retrieval normally drops managed submission metadata and scratch logs. Use `--keep-diagnostics` to retain those files. Failed submissions retain intent and source.

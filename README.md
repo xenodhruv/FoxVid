@@ -4,6 +4,8 @@ FoxVid is a headless CLI for running video inference on Kaggle. The Rust executa
 
 ## Current status
 
+MiniMax H3 is the primary production target. The dual-T4 route has an offline prototype and awaits licensing and live qualification. Wan 1.3B and LTX 2B are verified historical baselines. See the [H3 deployment plan](docs/MODELS.md#minimax-h3-production-target).
+
 CPU transport, mounted model preflight, and GPU text-to-video have passed live testing. Wan produced one recognizable 480p clip on T4. Faithful animation of supplied artwork is the [product goal](docs/VISION.md). Private image transport passed a live CPU test with a synthetic image. The LTX-Video 2B distilled image-to-video adapter is implemented and passes offline checks, and produced its first live clip on two T4s from a synthetic keyframe: coherent, on-model motion in about 3.5 minutes of worker time. FV-016 added end-frame and intermediate keyframes and warm multi-clip batches: with keyframes, owner-approved anime stills stay on-model, though in-betweens can read as cross-fades. TPU allocation is a critical unresolved blocker. See the [benchmarks](docs/BENCHMARKS.md).
 
 ## Setup

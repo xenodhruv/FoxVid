@@ -1,0 +1,120 @@
+{
+  "schema": 1,
+  "status": "research-only",
+  "profiles": {
+    "tp2_fl2va": [
+      {
+        "role": "transformer",
+        "repo": "Comfy-Org/MiniMax-H3",
+        "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+        "file": "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "path": "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "bytes": 20970379616,
+        "sha256": "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a"
+      },
+      {
+        "role": "text_encoder",
+        "repo": "Comfy-Org/MiniMax-H3",
+        "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+        "file": "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "path": "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "bytes": 27141342152,
+        "sha256": "bc2ced0fbea64757fa9acddccfc0b3f4819d1dcf1da6c124d690d368be283923"
+      },
+      {
+        "role": "video_vae",
+        "repo": "Kijai/MiniMax-H3-experimental",
+        "revision": "43680538b2fc75274b1852b41b1e9cc7956b5dfb",
+        "file": "minimax_h3_video_vae_int8_convrot.safetensors",
+        "path": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "bytes": 3171670912,
+        "sha256": "9bb2d96f218c76babd85e0611b85ca8fb330a90546c01a0005e8a58a59593410"
+      },
+      {
+        "role": "audio_vae",
+        "repo": "Comfy-Org/MiniMax-H3",
+        "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+        "file": "vae/minimax_h3_audio_vae_fp32.safetensors",
+        "path": "vae/minimax_h3_audio_vae_fp32.safetensors",
+        "bytes": 605254808,
+        "sha256": "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48"
+      },
+      {
+        "role": "turbo",
+        "repo": "lightx2v/Minimax-h3-Turbo",
+        "revision": "30f485ed874aa44c8183348ad361c5eabad318da",
+        "file": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+        "path": "loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+        "bytes": 1956193000,
+        "sha256": "2339acdf19bfe123f46b971ea35d367a84adb85de43627e1eceafa5a5b2b111e"
+      }
+    ],
+    "quifox_stream_fl2va": [
+      {
+        "role": "transformer",
+        "repo": "joeygambino/MiniMax-H3-comfy-native-fl2va",
+        "revision": "d24400b69702a0e242351a945bb23f22f702b36b",
+        "file": "MiniMax-H3-fl2va-pruned-comfy-w4a8.safetensors",
+        "path": "MiniMax-H3-fl2va-pruned-comfy-w4a8.safetensors",
+        "bytes": 12540870488,
+        "sha256": "18ce05a9e588618db5ae6dca380f242bf8041d9d47f3ffb5cd80d9dec9f9b1ec"
+      },
+      {
+        "role": "turbo",
+        "repo": "lightx2v/Minimax-h3-Turbo",
+        "revision": "30f485ed874aa44c8183348ad361c5eabad318da",
+        "file": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+        "path": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+        "bytes": 1956193000,
+        "sha256": "2339acdf19bfe123f46b971ea35d367a84adb85de43627e1eceafa5a5b2b111e"
+      },
+      {
+        "role": "video_vae",
+        "repo": "Kijai/MiniMax-H3-experimental",
+        "revision": "43680538b2fc75274b1852b41b1e9cc7956b5dfb",
+        "file": "minimax_h3_video_vae_int8_convrot.safetensors",
+        "path": "minimax_h3_video_vae_int8_convrot.safetensors",
+        "bytes": 3171670912,
+        "sha256": "9bb2d96f218c76babd85e0611b85ca8fb330a90546c01a0005e8a58a59593410"
+      },
+      {
+        "role": "audio_vae",
+        "repo": "Comfy-Org/MiniMax-H3",
+        "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+        "file": "vae/minimax_h3_audio_vae_fp32.safetensors",
+        "path": "minimax_h3_audio_vae_fp32.safetensors",
+        "bytes": 605254808,
+        "sha256": "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48"
+      },
+      {
+        "role": "text_encoder",
+        "repo": "Stick9190/qwen3vl_4b_int8_convrot",
+        "revision": "d9449494156acb47a84c68777d78bd8d9d5df97d",
+        "file": "qwen3vl_4b_int8_convrot.safetensors",
+        "path": "qwen3vl_4b_int8_convrot.safetensors",
+        "bytes": 5374169456,
+        "sha256": "ebbb3efdf4a6e1b766e32f6dc4fa92af9530edede0968c070b3e604aeca413aa"
+      },
+      {
+        "role": "text_projection",
+        "repo": "NicoLab28/ClipProj-MiniMax-H3",
+        "revision": "2ebdbcdc27a29a9607efdb221a9afcb9a0cdd808",
+        "file": "mmh3-4b-ClipProj-v3.1.safetensors",
+        "path": "mmh3-4b-ClipProj-v3.1.safetensors",
+        "bytes": 26256128,
+        "sha256": "0184e5c8d666a131962506d21949c2d8a8c6f33445b7b5e347e9a7e0a5baa819"
+      }
+    ],
+    "pika_quality_candidate": [
+      {
+        "role": "pika_adapter",
+        "repo": "Comfy-Org/MiniMax-H3",
+        "revision": "4b53a35191437de05370da548e59aeabe2a5a09a",
+        "file": "loras/pika_h3_flex_fl2va_v1_bf16.safetensors",
+        "path": "loras/pika_h3_flex_fl2va_v1_bf16.safetensors",
+        "bytes": 1956172304,
+        "sha256": "cc5453aeecd6189468409003fe4cf1b57e52ff3a830a0a154b87decbe07358b7"
+      }
+    ]
+  }
+}

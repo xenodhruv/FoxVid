@@ -1,5 +1,7 @@
 # Roadmap
 
+**FV-019 · MiniMax H3 deployment feasibility.** H3 is the production target. Prepare a dual-T4 FL2VA worker and clear the territorial licence and hosting requirements before any weights or compute. Wan and LTX development is limited to baseline preservation. The H3 benchmark and TPU research are separate assignments. [H3 deployment plan](MODELS.md#minimax-h3-production-target)
+
 **FV-016 · Keyframe control and warm batches live verified.** `generate --end/--keyframe` and `batch` rendered three clips of owner-approved anime stills in one job (notebook v13). Keyframes keep identity: start-only drifted off-model, start+end invented in-between motion, start+middle+end was best but its blink partly cross-fades. Warm clips take about 50 s after a 142 s cold load. [Evidence](BENCHMARKS.md#keyframe-control-and-warm-batch)
 
 **FV-014 · First LTX image-to-video clip delivered.** `generate --model ltx-video-2b-distilled --image` rendered a coherent 2 s clip from a synthetic keyframe on two T4s (notebook v12). Prompt adherence (no full blink, a stronger mouth motion than asked) and slight eye-detail drift remain. Real artwork waits on Kaggle's retention terms.
