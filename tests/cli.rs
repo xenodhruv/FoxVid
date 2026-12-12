@@ -583,7 +583,7 @@ fn unsafe_or_ambiguous_datasets_are_never_attached_or_deleted() {
         ("input_create_fails", "dataset_create_failed"),
         ("input_interrupted", "dataset_creation_unconfirmed"),
         ("input_wrong_url", "dataset_identity_mismatch"),
-        ("input_denied", "kaggle_access_denied"),
+        ("input_denied", "dataset_status_denied"),
         ("wrong_owner", "kaggle_owner_mismatch"),
     ] {
         let remote = fixture.0.join("remote");
@@ -633,7 +633,7 @@ fn unsafe_or_ambiguous_datasets_are_never_attached_or_deleted() {
             "input_denied" => {
                 assert_eq!(
                     fixture.call(mode, &discard, false)["code"],
-                    "kaggle_access_denied"
+                    "dataset_status_denied"
                 );
                 assert!(remote.join("dataset").is_dir());
             }
@@ -779,4 +779,286 @@ fn models_lists_wan_and_ltx() {
     assert_eq!(result["models"][1]["mode"], "image-to-video");
     assert_eq!(result["models"][1]["defaults"]["fps"], 24);
     assert!(!state.exists());
+}
+
+fn sized_png(path: &Path, width: u32, height: u32, shade: u8) {
+    let data = (0..width * height)
+        .flat_map(|i| [shade, (i % 251) as u8, 255 - shade])
+        .collect::<Vec<_>>();
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&data).unwrap();
+    writer.finish().unwrap();
+    fs::write(path, out).unwrap();
+}
+
+#[test]
+fn keyframe_requests_are_validated_and_deduplicated_locally() {
+    let state = state_path();
+    fs::create_dir_all(&state).unwrap();
+    let (start, middle, end, small) = (
+        state.join("start.png"),
+        state.join("middle.png"),
+        state.join("end.png"),
+        state.join("small.png"),
+    );
+    sized_png(&start, 72, 48, 10);
+    sized_png(&middle, 72, 48, 120);
+    sized_png(&end, 72, 48, 240);
+    sized_png(&small, 36, 24, 50);
+    let run = |extra: &[&str]| {
+        cli(&state)
+            .args([
+                "generate",
+                "--model",
+                "ltx-video-2b-distilled",
+                "--prompt",
+                "she smiles",
+                "--image",
+                start.to_str().unwrap(),
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let error = |extra: &[&str]| -> Value {
+        let output = run(extra);
+        assert_eq!(output.status.code(), Some(1), "{extra:?}");
+        serde_json::from_slice(&output.stderr).unwrap()
+    };
+    let mid = format!("24={}", middle.display());
+    let end_arg = end.to_str().unwrap();
+    let output = run(&["--end", end_arg, "--keyframe", &mid, "--dry-run"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let spec = &plan["job_spec"];
+    let clip = &spec["clips"][0];
+    assert_eq!(clip["mode"], "keyframes");
+    assert_eq!(clip["output"], "video.mp4");
+    let frames: Vec<_> = clip["conditioning"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["frame"].as_u64().unwrap(), c["image"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(frames, [(0, 0), (24, 1), (48, 2)]);
+    let names: Vec<_> = spec["input"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "frame-000000.png",
+            "frame-000001.png",
+            "frame-000002.png",
+            "foxvid-input.json"
+        ]
+    );
+    for (c, frame) in clip["conditioning"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(spec["input"]["frames"].as_array().unwrap())
+    {
+        assert_eq!(c["sha256"], frame["sha256"]);
+    }
+    assert!(spec["batch"].is_null());
+    // The same file as start and end is uploaded once.
+    let looped = run(&["--end", start.to_str().unwrap(), "--dry-run"]);
+    let looped: Value = serde_json::from_slice(&looped.stdout).unwrap();
+    assert_eq!(looped["job_spec"]["clips"][0]["mode"], "first-last");
+    assert_eq!(
+        looped["job_spec"]["input"]["frames"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    for (extra, code) in [
+        (
+            vec!["--keyframe".to_owned(), format!("0={}", middle.display())],
+            "keyframe_index_invalid",
+        ),
+        (
+            vec!["--keyframe".to_owned(), format!("48={}", middle.display())],
+            "keyframe_index_invalid",
+        ),
+        (
+            vec![
+                "--keyframe".to_owned(),
+                mid.clone(),
+                "--keyframe".to_owned(),
+                mid.clone(),
+            ],
+            "keyframe_index_invalid",
+        ),
+        (
+            vec!["--end".to_owned(), small.display().to_string()],
+            "keyframe_size_mismatch",
+        ),
+    ] {
+        let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+        assert_eq!(error(&extra)["code"], code, "{extra:?}");
+    }
+    assert!(!state.join("provider-must-not-run").exists());
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 4, "no job state");
+    fs::remove_dir_all(&state).unwrap();
+}
+
+fn write_batch(dir: &Path, clips: usize) -> PathBuf {
+    for (name, shade) in [("start.png", 10), ("middle.png", 120), ("end.png", 240)] {
+        sized_png(&dir.join(name), 72, 48, shade);
+    }
+    let all = [
+        serde_json::json!({"prompt": "she looks", "seed": 7, "image": "start.png"}),
+        serde_json::json!({"prompt": "she smiles", "seed": 7, "image": "start.png", "end": "end.png"}),
+        serde_json::json!({"prompt": "she smiles", "seed": 7, "image": "start.png",
+            "keyframes": {"24": "middle.png"}, "end": "end.png"}),
+    ];
+    let batch = serde_json::json!({
+        "pad_to": "72x48", "clips": (0..clips).map(|i| all[i % 3].clone()).collect::<Vec<_>>(),
+    });
+    let path = dir.join("batch.json");
+    fs::write(&path, batch.to_string()).unwrap();
+    path
+}
+
+#[test]
+fn batch_plans_one_job_with_shared_inputs_and_bounded_clips() {
+    let state = state_path();
+    fs::create_dir_all(&state).unwrap();
+    let file = write_batch(&state, 3);
+    let output = cli(&state)
+        .args(["batch", "--dry-run"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let spec = &plan["job_spec"];
+    assert_eq!(spec["batch"], true);
+    assert_eq!(plan["timeout_seconds"], 900);
+    assert_eq!(spec["model"], "ltx-video-2b-distilled");
+    let clips = spec["clips"].as_array().unwrap();
+    let modes: Vec<_> = clips.iter().map(|c| c["mode"].as_str().unwrap()).collect();
+    assert_eq!(modes, ["first", "first-last", "keyframes"]);
+    let outputs: Vec<_> = clips
+        .iter()
+        .map(|c| c["output"].as_str().unwrap())
+        .collect();
+    assert_eq!(outputs, ["clip-01.mp4", "clip-02.mp4", "clip-03.mp4"]);
+    assert_eq!(spec["input"]["files"].as_array().unwrap().len(), 4);
+    assert!(spec["prompt"].is_null());
+    assert!(
+        !plan.to_string().contains("start.png"),
+        "source path leaked"
+    );
+    for (clips, mutate, code) in [
+        (5, None, "batch_invalid"),
+        (1, Some(("extra", serde_json::json!(1))), "batch_invalid"),
+    ] {
+        let file = write_batch(&state, clips);
+        if let Some((key, value)) = mutate {
+            let mut batch: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            batch[key] = value;
+            fs::write(&file, batch.to_string()).unwrap();
+        }
+        let output = cli(&state)
+            .args(["batch", "--dry-run"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["code"], code);
+    }
+    assert!(!state.join("provider-must-not-run").exists());
+    fs::remove_dir_all(&state).unwrap();
+}
+
+#[test]
+fn batch_recovers_verified_clips_from_a_failed_run_after_a_transient_status_403() {
+    use sha2::{Digest, Sha256};
+    let fixture = KaggleFixture::new();
+    let mode = "batch_error_status_403_once";
+    let file = write_batch(&fixture.0, 3);
+    fixture.call(mode, &["smoke", "--confirm-new-notebook"], true);
+    // The fresh dataset answers 403 once although the owner lists it; submission waits it out.
+    let submitted = fixture.call(mode, &["batch", file.to_str().unwrap()], true);
+    assert!(fixture.0.join("remote/status-denied-once").exists());
+    assert_eq!(submitted["version"], 2);
+    let job = submitted["job_id"].as_str().unwrap();
+    let spec: Value =
+        serde_json::from_slice(&fs::read(fixture.0.join(mode).join(job).join("job.json")).unwrap())
+            .unwrap();
+    let input = &spec["spec"]["input"];
+    let outputs = fixture.0.join("remote/outputs");
+    fs::create_dir(&outputs).unwrap();
+
+    // No manifest: nothing to recover.
+    assert_eq!(
+        fixture.call(mode, &["fetch", job], false)["code"],
+        "job_failed"
+    );
+
+    let clip = |name: &str, body: &[u8]| {
+        fs::write(outputs.join(name), body).unwrap();
+        format!("{:x}", Sha256::digest(body))
+    };
+    let first = clip("clip-01.mp4", b"first clip bytes");
+    let third = clip("clip-03.mp4", b"third clip bytes");
+    let manifest = |third_hash: &str| {
+        serde_json::json!({
+            "job": {"job_id": job}, "status": "partial", "output": null,
+            "input": {"verified": true, "nonce": input["nonce"], "files": input["files"]},
+            "clips": [
+                {"output": "clip-01.mp4", "status": "ok", "sha256": first},
+                {"output": "clip-02.mp4", "status": "failed", "error": "OutOfMemoryError: fixture"},
+                {"output": "clip-03.mp4", "status": "ok", "sha256": third_hash},
+            ]
+        })
+        .to_string()
+    };
+    fs::write(outputs.join("manifest.json"), manifest(&"0".repeat(64))).unwrap();
+    assert_eq!(
+        fixture.call(mode, &["fetch", job], false)["code"],
+        "invalid_manifest"
+    );
+    fs::write(outputs.join("manifest.json"), manifest(&third)).unwrap();
+    let fetched = fixture.call(mode, &["fetch", job], true);
+    assert_eq!(fetched["status"], "partial");
+    assert_eq!(fetched["provider_status"], "error");
+    assert_eq!(fetched["input_verified"], true);
+    let statuses: Vec<_> = fetched["clips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, ["ok", "failed", "ok"]);
+    let artifacts = fixture.0.join(mode).join(job).join("artifacts");
+    assert_eq!(
+        fs::read(artifacts.join("clip-03.mp4")).unwrap(),
+        b"third clip bytes"
+    );
+    assert!(!artifacts.join("clip-02.mp4").exists());
+    // The shared input dataset is then cleaned up as for a single clip.
+    assert_eq!(
+        fixture.call(mode, &["cleanup", job, "--confirm"], true)["status"],
+        "deleted"
+    );
+    assert!(!fixture.0.join("remote/dataset").exists());
 }

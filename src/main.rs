@@ -2,11 +2,12 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::{
     env,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, ExitCode},
     time::Duration,
 };
 
+mod clips;
 mod image;
 mod input;
 mod lifecycle;
@@ -85,9 +86,15 @@ enum Action {
         device: String,
         #[arg(long)]
         prompt: String,
-        /// Keyframe PNG for image-to-video models. It travels through a temporary private dataset.
+        /// Start keyframe PNG (frame 0) for image-to-video models. It travels through a temporary private dataset.
         #[arg(long)]
         image: Option<PathBuf>,
+        /// End keyframe PNG, placed at the last frame.
+        #[arg(long, requires = "image")]
+        end: Option<PathBuf>,
+        /// Intermediate keyframe as FRAME=PATH, for example 24=middle.png. Repeatable.
+        #[arg(long, requires = "image", value_parser = clips::parse_keyframe)]
+        keyframe: Vec<(u32, PathBuf)>,
         /// Pad the keyframe to WIDTHxHEIGHT. The image is never cropped or scaled locally.
         #[arg(long, requires = "image", value_parser = image::parse_size)]
         pad_to: Option<(u32, u32)>,
@@ -109,6 +116,13 @@ enum Action {
         /// Kaggle execution limit in seconds, excluding queue time.
         #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u32).range(60..=3600))]
         timeout_seconds: u32,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Submit several image-to-video clips in one job that loads the model once.
+    Batch {
+        /// JSON batch file. Image paths are relative to its folder.
+        file: PathBuf,
         #[arg(long)]
         dry_run: bool,
     },
@@ -243,24 +257,6 @@ fn registered_weights<'a>(profile: &'a Value, model: &str, device: &str) -> Resu
         })
 }
 
-/// The keyframe must already have the output aspect ratio, so the remote side only
-/// resamples it and never crops artwork away.
-fn check_aspect(frame: &Value, width: u32, height: u32) -> Result<()> {
-    let (w, h) = (frame["width"].as_u64(), frame["height"].as_u64());
-    match (w, h) {
-        (Some(w), Some(h)) if w * u64::from(height) == h * u64::from(width) => Ok(()),
-        _ => Err(JobError::boxed(
-            "keyframe_aspect_mismatch",
-            format!(
-                "The keyframe is {}x{} but the output is {width}x{height}. Use a keyframe with the same aspect ratio, or --pad-to with a matching size.",
-                w.unwrap_or(0),
-                h.unwrap_or(0)
-            ),
-            json!({"keyframe": [w, h], "output": [width, height]}),
-        )),
-    }
-}
-
 fn run(cli: Cli) -> Result<Value> {
     let registry = MODELS
         .iter()
@@ -277,7 +273,7 @@ fn run(cli: Cli) -> Result<Value> {
             json!({"kind":"tpu_diagnostic","device":"tpu","accelerator":"TpuV5E8","timeout_seconds":300}),
             dry_run,
             false,
-            None,
+            &[],
         )?,
         Action::Smoke {
             image: path,
@@ -294,7 +290,7 @@ fn run(cli: Cli) -> Result<Value> {
                 (Some(path), Some(owner)) => {
                     let source = image::read_source(path)?;
                     let prepared = image::normalize(&source, image::Layout { pad_to, background })?;
-                    spec["input"] = input::plan(owner, &prepared);
+                    spec["input"] = input::plan(owner, std::slice::from_ref(&prepared));
                     Some(prepared)
                 }
                 _ => None,
@@ -305,7 +301,7 @@ fn run(cli: Cli) -> Result<Value> {
                 spec,
                 dry_run,
                 cli.confirm_new_notebook,
-                prepared.as_ref(),
+                prepared.as_slice(),
             )?
         }
         Action::Preflight {
@@ -327,7 +323,7 @@ fn run(cli: Cli) -> Result<Value> {
                 }),
                 dry_run,
                 cli.confirm_new_notebook,
-                None,
+                &[],
             )?
         }
         Action::Generate {
@@ -335,6 +331,8 @@ fn run(cli: Cli) -> Result<Value> {
             device,
             prompt,
             image: path,
+            end,
+            keyframe,
             pad_to,
             background,
             width,
@@ -344,103 +342,53 @@ fn run(cli: Cli) -> Result<Value> {
             seed,
             timeout_seconds,
             dry_run,
-        } => {
-            let entry = find_model(&registry, &model)?;
-            let profile = model_profile(entry, &model, &device)?;
-            if prompt.trim().is_empty() || prompt.len() > 8192 {
-                return Err("Prompt must contain between 1 and 8192 UTF-8 bytes".into());
+        } => generate(
+            &registry,
+            state,
+            cli.owner,
+            cli.confirm_new_notebook,
+            Render {
+                model,
+                device,
+                size: (width, height, frames),
+                steps,
+                timeout_seconds,
+                layout: image::Layout { pad_to, background },
+                clips: vec![clips::ClipRequest {
+                    prompt,
+                    seed,
+                    image: path,
+                    end,
+                    keyframes: keyframe,
+                }],
+                batch: false,
+            },
+            dry_run,
+        )?,
+        Action::Batch { file, dry_run } => {
+            let (batch, requests, layout) = clips::read_batch(&file)?;
+            let timeout_seconds = batch.timeout_seconds.unwrap_or(900);
+            if !(60..=3600).contains(&timeout_seconds) {
+                return Err("Batch timeout_seconds must be between 60 and 3600".into());
             }
-            let defaults = &entry["defaults"];
-            let pick = |value: Option<u32>, key: &str| {
-                value
-                    .or_else(|| defaults[key].as_u64().map(|v| v as u32))
-                    .ok_or_else(|| format!("{model} has no default {key}"))
-            };
-            let (width, height, frames) = (
-                pick(width, "width")?,
-                pick(height, "height")?,
-                pick(frames, "frames")?,
-            );
-            let mut spec = json!({
-                "kind": "generate", "model": model, "device": device, "prompt": prompt,
-                "width": width, "height": height, "frames": frames, "seed": seed,
-                "fps": defaults["fps"], "timeout_seconds": timeout_seconds,
-                "accelerator": profile["accelerator"],
-                "adapter": profile["adapter"], "source": profile["source"],
-                "upstream_revision": profile["revision"],
-            });
-            let image_to_video = entry["mode"] == "image-to-video";
-            if image_to_video != path.is_some() {
-                return Err(JobError::boxed(
-                    "image_mismatch",
-                    if image_to_video {
-                        format!("{model} animates a keyframe. Pass --image keyframe.png.")
-                    } else {
-                        format!("{model} is text-to-video and takes no --image.")
-                    },
-                    json!({"model": model}),
-                ));
-            }
-            if image_to_video {
-                // Fixed distilled schedule: the step count is part of the recipe.
-                if steps.is_some() {
-                    return Err(format!(
-                        "{model} uses its fixed distilled schedule; remove --steps"
-                    )
-                    .into());
-                }
-                if !(256..=768).contains(&width)
-                    || !(256..=768).contains(&height)
-                    || width % 32 != 0
-                    || height % 32 != 0
-                    || width * height > 768 * 512
-                    || !(9..=121).contains(&frames)
-                    || (frames - 1) % 8 != 0
-                {
-                    return Err("Use dimensions in multiples of 32 from 256 to 768 with at most 768x512 pixels, and 9 to 121 frames of form 8n+1".into());
-                }
-                spec["code_revision"] = profile["code_revision"].clone();
-            } else {
-                let steps = pick(steps, "steps")?;
-                if !(128..=832).contains(&width)
-                    || !(128..=832).contains(&height)
-                    || width % 32 != 0
-                    || height % 32 != 0
-                    || width * height > 832 * 480
-                    || !(17..=81).contains(&frames)
-                    || (frames - 1) % 4 != 0
-                    || !(1..=50).contains(&steps)
-                {
-                    return Err("Use dimensions in multiples of 32 with at most 832x480 pixels, 17 to 81 frames of form 4n+1, and 1 to 50 steps".into());
-                }
-                spec["steps"] = json!(steps);
-                spec["flow_shift"] = profile["flow_shift"].clone();
-                spec["guidance"] = profile["guidance"].clone();
-            }
-            let prepared = match path {
-                None => None,
-                Some(path) => {
-                    let owner = cli
-                        .owner
-                        .clone()
-                        .filter(|value| slug(value))
-                        .ok_or("Set --owner or FOXVID_OWNER to your Kaggle username")?;
-                    let source = image::read_source(&path)?;
-                    let prepared = image::normalize(&source, image::Layout { pad_to, background })?;
-                    check_aspect(&prepared.frame, width, height)?;
-                    spec["input"] = input::plan(&owner, &prepared);
-                    Some(prepared)
-                }
-            };
-            // Local request checks come first so they never depend on registry state.
-            spec["weights"] = json!(registered_weights(profile, &model, &device)?);
-            submit(
+            generate(
+                &registry,
                 state,
                 cli.owner,
-                spec,
-                dry_run,
                 cli.confirm_new_notebook,
-                prepared.as_ref(),
+                Render {
+                    model: batch
+                        .model
+                        .unwrap_or_else(|| "ltx-video-2b-distilled".into()),
+                    device: "gpu".into(),
+                    size: (batch.width, batch.height, batch.frames),
+                    steps: None,
+                    timeout_seconds,
+                    layout,
+                    clips: requests,
+                    batch: true,
+                },
+                dry_run,
             )?
         }
         Action::Status { job } => status(state, &read_job(state, &job)?, false)?,
@@ -480,6 +428,153 @@ fn run(cli: Cli) -> Result<Value> {
         )?,
     };
     Ok(result)
+}
+
+struct Render {
+    model: String,
+    device: String,
+    size: (Option<u32>, Option<u32>, Option<u32>),
+    steps: Option<u32>,
+    timeout_seconds: u32,
+    layout: image::Layout,
+    clips: Vec<clips::ClipRequest>,
+    batch: bool,
+}
+
+fn generate(
+    registry: &[Value],
+    state: &Path,
+    owner: Option<String>,
+    confirm_new: bool,
+    request: Render,
+    dry_run: bool,
+) -> Result<Value> {
+    let Render {
+        model,
+        device,
+        size,
+        steps,
+        timeout_seconds,
+        layout,
+        clips: requests,
+        batch,
+    } = request;
+    let entry = find_model(registry, &model)?;
+    let profile = model_profile(entry, &model, &device)?;
+    for clip in &requests {
+        if clip.prompt.trim().is_empty() || clip.prompt.len() > 8192 {
+            return Err("Prompt must contain between 1 and 8192 UTF-8 bytes".into());
+        }
+    }
+    let defaults = &entry["defaults"];
+    let pick = |value: Option<u32>, key: &str| {
+        value
+            .or_else(|| defaults[key].as_u64().map(|v| v as u32))
+            .ok_or_else(|| format!("{model} has no default {key}"))
+    };
+    let (width, height, frames) = (
+        pick(size.0, "width")?,
+        pick(size.1, "height")?,
+        pick(size.2, "frames")?,
+    );
+    let first = &requests[0];
+    let mut spec = json!({
+        "kind": "generate", "model": model, "device": device,
+        "width": width, "height": height, "frames": frames,
+        "fps": defaults["fps"], "timeout_seconds": timeout_seconds,
+        "accelerator": profile["accelerator"],
+        "adapter": profile["adapter"], "source": profile["source"],
+        "upstream_revision": profile["revision"],
+    });
+    if !batch {
+        spec["prompt"] = json!(first.prompt);
+        spec["seed"] = json!(first.seed);
+    }
+    let image_to_video = entry["mode"] == "image-to-video";
+    if let Some(clip) = requests
+        .iter()
+        .find(|clip| image_to_video != clip.image.is_some())
+    {
+        let _ = clip;
+        return Err(JobError::boxed(
+            "image_mismatch",
+            if image_to_video {
+                format!("{model} animates a keyframe. Pass --image keyframe.png.")
+            } else {
+                format!("{model} is text-to-video and takes no --image.")
+            },
+            json!({"model": model}),
+        ));
+    }
+    if batch && !image_to_video {
+        return Err(format!(
+            "Batches are supported for image-to-video models only; {model} is text-to-video."
+        )
+        .into());
+    }
+    let mut images = Vec::new();
+    if image_to_video {
+        // Fixed distilled schedule: the step count is part of the recipe.
+        if steps.is_some() {
+            return Err(
+                format!("{model} uses its fixed distilled schedule; remove --steps").into(),
+            );
+        }
+        if !(256..=768).contains(&width)
+            || !(256..=768).contains(&height)
+            || width % 32 != 0
+            || height % 32 != 0
+            || width * height > 768 * 512
+            || !(9..=121).contains(&frames)
+            || (frames - 1) % 8 != 0
+        {
+            return Err("Use dimensions in multiples of 32 from 256 to 768 with at most 768x512 pixels, and 9 to 121 frames of form 8n+1".into());
+        }
+        spec["code_revision"] = profile["code_revision"].clone();
+        let outputs = if batch {
+            (1..=requests.len())
+                .map(|i| format!("clip-{i:02}.mp4"))
+                .collect::<Vec<_>>()
+        } else {
+            vec!["video.mp4".to_owned()]
+        };
+        let (clip_specs, prepared) = clips::prepare(
+            &requests,
+            layout,
+            (width, height, frames),
+            &entry["conditioning"],
+            &outputs,
+        )?;
+        spec["clips"] = json!(clip_specs);
+        if batch {
+            spec["batch"] = json!(true);
+        }
+        let owner = owner
+            .clone()
+            .filter(|value| slug(value))
+            .ok_or("Set --owner or FOXVID_OWNER to your Kaggle username")?;
+        spec["input"] = input::plan(&owner, &prepared);
+        images = prepared;
+    } else {
+        let steps = pick(steps, "steps")?;
+        if !(128..=832).contains(&width)
+            || !(128..=832).contains(&height)
+            || width % 32 != 0
+            || height % 32 != 0
+            || width * height > 832 * 480
+            || !(17..=81).contains(&frames)
+            || (frames - 1) % 4 != 0
+            || !(1..=50).contains(&steps)
+        {
+            return Err("Use dimensions in multiples of 32 with at most 832x480 pixels, 17 to 81 frames of form 4n+1, and 1 to 50 steps".into());
+        }
+        spec["steps"] = json!(steps);
+        spec["flow_shift"] = profile["flow_shift"].clone();
+        spec["guidance"] = profile["guidance"].clone();
+    }
+    // Local request checks come first so they never depend on registry state.
+    spec["weights"] = json!(registered_weights(profile, &model, &device)?);
+    submit(state, owner, spec, dry_run, confirm_new, &images)
 }
 
 fn main() -> ExitCode {

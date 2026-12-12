@@ -5,7 +5,7 @@
 //! requires a resolved job, a fresh ownership check and confirmation.
 
 use crate::Result;
-use crate::image::{FRAME_FILE, Prepared, sha256_hex};
+use crate::image::{Prepared, frame_file, sha256_hex};
 use crate::kaggle;
 use crate::lifecycle::{
     Job, JobError, Scratch, http_status, needs_login, path_str, provider_error, write_synced,
@@ -25,6 +25,9 @@ pub(crate) const MANIFEST_FILE: &str = "foxvid-input.json";
 const VERSION: u64 = 1;
 const READY_TIMEOUT: Duration = Duration::from_secs(180);
 const POLL: Duration = Duration::from_secs(5);
+/// A listed dataset answered one 403 right after creation (FV-014). Persistent denial is
+/// still an error, so the wait for it is short.
+const DENIED_RETRIES: u32 = 4;
 
 fn nonce() -> String {
     let seed = SystemTime::now()
@@ -42,33 +45,46 @@ fn nonce() -> String {
         .collect()
 }
 
-/// Build the dataset identity and manifest. Calls no provider.
-pub(crate) fn plan(owner: &str, prepared: &Prepared) -> Value {
+/// Build the dataset identity and manifest for one or more distinct images. Calls no provider.
+pub(crate) fn plan(owner: &str, images: &[Prepared]) -> Value {
     let nonce = nonce();
     let slug = format!("foxvid-input-{}", &nonce[..16]);
-    let manifest = manifest(&nonce, &prepared.frame);
+    let frames = images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            let mut frame = image.frame.clone();
+            frame["index"] = json!(index);
+            frame["file"] = json!(frame_file(index));
+            frame
+        })
+        .collect::<Vec<_>>();
+    let manifest = manifest(&nonce, &frames);
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).expect("serializable manifest");
+    let mut files = images
+        .iter()
+        .zip(&frames)
+        .map(|(image, frame)| json!({"name": frame["file"], "bytes": image.png.len(), "sha256": frame["sha256"]}))
+        .collect::<Vec<_>>();
+    files.push(json!({"name": MANIFEST_FILE, "bytes": manifest_bytes.len(), "sha256": sha256_hex(&manifest_bytes)}));
     json!({
         "dataset": format!("{owner}/{slug}"),
         "version": VERSION,
         "attachment": format!("{owner}/{slug}/{VERSION}"),
         "nonce": nonce,
-        "files": [
-            {"name": FRAME_FILE, "bytes": prepared.png.len(), "sha256": prepared.frame["sha256"]},
-            {"name": MANIFEST_FILE, "bytes": manifest_bytes.len(), "sha256": sha256_hex(&manifest_bytes)},
-        ],
-        "frames": [prepared.frame.clone()],
+        "files": files,
+        "frames": frames,
     })
 }
 
-fn manifest(nonce: &str, frame: &Value) -> Value {
-    json!({"format": 1, "kind": "foxvid-input", "nonce": nonce, "frames": [frame]})
+fn manifest(nonce: &str, frames: &[Value]) -> Value {
+    json!({"format": 1, "kind": "foxvid-input", "nonce": nonce, "frames": frames})
 }
 
 fn manifest_bytes(input: &Value) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec_pretty(&manifest(
         input["nonce"].as_str().ok_or("Input nonce missing")?,
-        &input["frames"][0],
+        input["frames"].as_array().ok_or("Input frames missing")?,
     ))?)
 }
 
@@ -116,7 +132,7 @@ fn error(
 }
 
 /// Persist intent, create the private dataset and verify it at its exact version.
-pub(crate) fn create(state: &Path, job: &Job, owner: &str, prepared: &Prepared) -> Result<Value> {
+pub(crate) fn create(state: &Path, job: &Job, owner: &str, images: &[Prepared]) -> Result<Value> {
     let input = &job.spec["input"];
     let (account, slug) = dataset(input)?;
     if account != owner {
@@ -125,7 +141,9 @@ pub(crate) fn create(state: &Path, job: &Job, owner: &str, prepared: &Prepared) 
     let dir = job.dir(state);
     let staging = dir.join("input");
     fs::create_dir(&staging)?;
-    fs::write(staging.join(FRAME_FILE), &prepared.png)?;
+    for (index, image) in images.iter().enumerate() {
+        fs::write(staging.join(frame_file(index)), &image.png)?;
+    }
     fs::write(staging.join(MANIFEST_FILE), manifest_bytes(input)?)?;
     let title = format!("FoxVid input {}", &slug[slug.len() - 8..]);
     fs::write(
@@ -185,14 +203,21 @@ pub(crate) fn create(state: &Path, job: &Job, owner: &str, prepared: &Prepared) 
         ));
     }
     let started = Instant::now();
+    let mut denied = 0;
     loop {
         let remote = match inspect(state, job, owner) {
             Ok(remote) => remote,
-            // Follow-up reads can lag a fresh ready status. Retry within the bound.
+            // Follow-up reads can lag a fresh ready status, and a fresh dataset that the
+            // owner inventory already lists can briefly answer 403. Retry within the bound.
             Err(e)
                 if started.elapsed() < READY_TIMEOUT
-                    && e.downcast_ref::<JobError>()
-                        .is_some_and(|e| e.code == "dataset_unverified") =>
+                    && e.downcast_ref::<JobError>().is_some_and(|e| {
+                        e.code == "dataset_unverified"
+                            || (e.code == "dataset_status_denied" && {
+                                denied += 1;
+                                denied <= DENIED_RETRIES
+                            })
+                    }) =>
             {
                 thread::sleep(POLL);
                 continue;
@@ -269,6 +294,13 @@ fn status_or_absence(
             Some(403) if !owner_lists(owner, args[2])? => {
                 Ok(Err("denied_read_and_owner_inventory_absent"))
             }
+            // Listed by the owner yet unreadable: seen right after creation (FV-014). The
+            // dataset is present, so this is never absence; callers decide whether to wait.
+            Some(403) => Err(JobError::boxed(
+                "dataset_status_denied",
+                "Kaggle denied the dataset status read although the dataset is listed in your inventory. It is preserved. Retry later.",
+                json!({"operation": operation, "http_status": 403, "reference": args[2]}),
+            )),
             _ => Err(provider_error(e, operation)),
         },
     }
@@ -519,7 +551,15 @@ pub(crate) fn record_verified(state: &Path, job: &Job) -> Result<()> {
 /// hashes stay with the job. The caller's original file is never touched.
 fn remove_staging(state: &Path, job: &Job) -> Result<()> {
     let staging = job.dir(state).join("input");
-    for name in [FRAME_FILE, MANIFEST_FILE, "dataset-metadata.json"] {
+    let listed = expected_files(&job.spec["input"])?;
+    let names = listed
+        .keys()
+        .map(String::as_str)
+        .chain([MANIFEST_FILE, "dataset-metadata.json"]);
+    for name in names {
+        if name.contains(['/', '\\']) || name.starts_with('.') {
+            return Err("Invalid input file name in the job binding".into());
+        }
         match fs::remove_file(staging.join(name)) {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
             _ => {}

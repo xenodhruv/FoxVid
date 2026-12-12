@@ -11,6 +11,11 @@ use sha2::{Digest, Sha256};
 use std::{fs, io::Read, path::Path};
 
 pub(crate) const FRAME_FILE: &str = "frame-000000.png";
+
+/// Dataset file name of the job's `index`-th distinct input image (not a video frame number).
+pub(crate) fn frame_file(index: usize) -> String {
+    format!("frame-{index:06}.png")
+}
 pub(crate) const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_SIDE: u32 = 4096;
 pub(crate) const MAX_PIXELS: u64 = 3840 * 2160;

@@ -108,3 +108,64 @@ class InputVerificationTests(unittest.TestCase):
             self.worker["verify_input"](self.expected, self.root)
         with self.assertRaisesRegex(RuntimeError, "found 0"):
             self.worker["verify_input"](dict(self.expected, nonce="other"), self.root)
+
+
+class LtxBatchRecoveryTests(unittest.TestCase):
+    def test_a_failed_clip_is_recorded_and_the_others_are_kept(self):
+        import json
+        import tempfile
+
+        worker = runpy.run_path(str(Path(__file__).resolve().parents[1] / "worker/run.py"))
+        scope = worker["render_ltx"].__globals__
+        torch = Mock()
+        torch.cuda.is_available.return_value = True
+        torch.cuda.device_count.return_value = 2
+        torch.cuda.max_memory_allocated.return_value = 1
+        torch.cuda.max_memory_reserved.return_value = 2
+        torch.cuda.get_device_capability.return_value = (7, 5)
+        torch.version.cuda = "12"
+        torch.__version__ = "fixture"
+        torch.cuda.get_device_properties.return_value = Mock(total_memory=16)
+        torch.cuda.get_device_properties.return_value.name = "T4"
+        torch.device.side_effect = lambda name: Mock(type="cuda", name=name)
+        spec = {"width": 288, "height": 192, "frames": 17, "fps": 24, "batch": True,
+                "weights": "w", "code_revision": "c",
+                "input": {"frames": [{"index": 0, "file": "frame-000000.png", "width": 432,
+                                      "height": 288, "sha256": "a"}]},
+                "clips": [{"output": f"clip-0{n}.mp4", "mode": "first", "seed": n, "prompt": "p",
+                           "conditioning": [{"frame": 0, "image": 0, "sha256": "a", "strength": 1.0}]}
+                          for n in (1, 2, 3)]}
+        rendered = []
+
+        def render(_spec, clip, *_args):
+            if clip["seed"] == 2:
+                raise RuntimeError("CUDA out of memory (fixture)")
+            rendered.append(clip["seed"])
+            return "video", {"denoising_seconds": 1.0}, {"cuda_peak_allocated_bytes": 1}
+
+        def write(_video, output, _fps):
+            Path(output).write_bytes(b"mp4 " + output.name.encode())
+
+        with tempfile.TemporaryDirectory() as scratch, \
+                patch.dict(sys.modules, torch=torch), \
+                patch.dict(scope, verify_input=lambda _e: {"verified": True, "mount": "m", "files": []},
+                           attached_model=lambda _w: Path("root"), ltx_layout=lambda _r: {},
+                           install_ltx=lambda _s: None,
+                           load_ltx=lambda *_a: (None, None, {}, {"prompts_encoded": 2,
+                                                                  "model_loading_wall_seconds": 3.0}),
+                           render_ltx_clip=render, write_mp4=write, verify_mp4=lambda *_a: None,
+                           version=lambda _n: "x"):
+            work = Path(scratch)
+            worker["render_ltx"](spec, work)
+            manifest = json.loads((work / "manifest.json").read_text())
+            self.assertEqual(rendered, [1, 3])
+            self.assertEqual([c["status"] for c in manifest["clips"]], ["ok", "failed", "ok"])
+            self.assertEqual(manifest["status"], "partial")
+            self.assertIn("out of memory", manifest["clips"][1]["error"])
+            self.assertFalse((work / "clip-02.mp4").exists())
+            self.assertEqual(len(manifest["clips"][0]["sha256"]), 64)
+            self.assertEqual(manifest["timings"]["model_loading_wall_seconds"], 3.0)
+            # A single clip still fails the job.
+            single = dict(spec, batch=False, clips=[spec["clips"][1]])
+            with self.assertRaisesRegex(RuntimeError, "out of memory"):
+                worker["render_ltx"](single, work)

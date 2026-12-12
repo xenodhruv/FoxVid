@@ -60,6 +60,8 @@ LTX_RECIPE = {
 LTX_NEGATIVE_PROMPT = "worst quality, inconsistent motion, blurry, jittery, distorted"
 LTX_TEXT_LENGTH = 256
 LTX_IMAGE_NOISE = 0.15
+LTX_MAX_CLIPS = 4
+LTX_CONDITIONING_MODES = ("first", "first-last", "keyframes")
 
 
 def install(*packages, deps=True):
@@ -416,8 +418,9 @@ def ltx_layout(root):
             "text_encoder": root / "text_encoder", "tokenizer": root / "tokenizer"}
 
 
-def encode_ltx_prompts(files, prompt, device, dtype):
-    """Load T5 straight onto its own device, encode both prompts, return them and free it."""
+def encode_ltx_prompts(files, prompts, device, dtype):
+    """Load T5 once onto its own device, encode every distinct prompt and the shared
+    negative prompt, return them on the host and free the encoder."""
     import torch
     from transformers import T5EncoderModel, T5Tokenizer
 
@@ -430,17 +433,21 @@ def encode_ltx_prompts(files, prompt, device, dtype):
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     loaded = time.perf_counter()
-    outputs = []
+    distinct = list(dict.fromkeys(prompts))
+    outputs = {}
     with torch.inference_mode():
         # Same tokenization as LTXVideoPipeline.encode_prompt: stripped text, 256 tokens.
-        for text in (prompt, LTX_NEGATIVE_PROMPT):
+        # Each prompt is encoded alone (batch 1), exactly as in a single-clip run.
+        for text in (*distinct, LTX_NEGATIVE_PROMPT):
+            if text in outputs:
+                continue
             tokens = tokenizer([text.strip()], padding="max_length", max_length=LTX_TEXT_LENGTH,
                                truncation=True, add_special_tokens=True, return_tensors="pt")
             mask = tokens.attention_mask.to(device)
             hidden = encoder(tokens.input_ids.to(device), attention_mask=mask)[0]
             if not torch.isfinite(hidden).all().item():
                 raise RuntimeError(f"T5 prompt encoding produced non-finite values in {dtype}")
-            outputs.append((hidden.float().cpu(), mask.cpu()))
+            outputs[text] = (hidden.float().cpu(), mask.cpu())
         if device.type == "cuda":
             torch.cuda.synchronize(device)
     encoded = time.perf_counter()
@@ -450,6 +457,7 @@ def encode_ltx_prompts(files, prompt, device, dtype):
         torch.cuda.empty_cache()
     return outputs, {"text_encoder_loading_seconds": loaded - started,
                      "prompt_encoding_seconds": encoded - loaded,
+                     "prompts_encoded": len(distinct) + 1,
                      "text_device": str(device), "text_dtype": str(dtype),
                      "text_device_peak_allocated_bytes": peak}
 
@@ -483,51 +491,134 @@ def load_ltx_renderer(files, device, dtype):
     return LTXMultiScalePipeline(pipeline, latent_upsampler=upsampler), pipeline
 
 
-def run_ltx(spec, files, image_path, render_device, text_device, render_dtype, text_dtype):
-    """Encode on text_device while loading the renderer, then sample both passes and decode."""
+def ltx_clips(spec, images):
+    """Validate every clip's conditioning against the job and the verified input images.
+
+    `images` maps image index to (path, width, height, sha256). Returns, per clip, the
+    list of (path, frame, strength) in frame order."""
+    frames, width, height = spec["frames"], spec["width"], spec["height"]
+    clips = spec.get("clips") or []
+    if not clips or len(clips) > LTX_MAX_CLIPS:
+        raise ValueError(f"A job holds 1 to {LTX_MAX_CLIPS} clips")
+    if len({clip["output"] for clip in clips}) != len(clips):
+        raise ValueError("Clip outputs must be distinct")
+    resolved = []
+    for number, clip in enumerate(clips, 1):
+        items = clip["conditioning"]
+        placed = [item["frame"] for item in items]
+        if not items or placed[0] != 0 or placed != sorted(set(placed)) or placed[-1] > frames - 1:
+            raise ValueError(f"Clip {number} conditioning frames must start at 0 and strictly "
+                             f"increase within the {frames} frames")
+        if clip.get("mode") not in LTX_CONDITIONING_MODES:
+            raise ValueError(f"Clip {number} has unsupported conditioning mode {clip.get('mode')}")
+        entries = []
+        for item in items:
+            path, w, h, digest = images[item["image"]]
+            if item["sha256"] != digest:
+                raise ValueError(f"Clip {number} frame {item['frame']} does not match its verified image")
+            if w * height != h * width:
+                raise ValueError(f"Clip {number} image aspect differs from {width}x{height}")
+            if not 0 < item["strength"] <= 1:
+                raise ValueError(f"Clip {number} conditioning strength must be in (0, 1]")
+            entries.append((path, item["frame"], float(item["strength"])))
+        resolved.append(entries)
+    return resolved
+
+
+def ltx_conditioning_media(path, width, height):
+    """Resample a verified keyframe to the output size, then apply upstream preprocessing.
+
+    The image already has the output aspect ratio, so this is a pure resample: upstream's
+    crop is a no-op, which the shape check confirms. Upstream would otherwise shrink a
+    full-size drawing to each pass with unfiltered bilinear interpolation, which aliases
+    thin linework; Lanczos keeps it clean."""
+    from ltx_video.inference import load_image_to_tensor_with_resize_and_crop
+    from PIL import Image
+
+    with Image.open(path) as source:
+        image = source.convert("RGB")
+    if image.size[0] * height != image.size[1] * width:
+        raise ValueError(f"Keyframe aspect differs from {width}x{height}")
+    if image.size != (width, height):
+        image = image.resize((width, height), Image.LANCZOS)
+    media = load_image_to_tensor_with_resize_and_crop(image, height, width, just_crop=True)
+    if tuple(media.shape) != (1, 3, 1, height, width):
+        raise RuntimeError(f"Conditioning preprocessing changed the frame to {tuple(media.shape)}")
+    return media
+
+
+def load_ltx(spec, files, prompts, render_device, text_device, render_dtype, text_dtype):
+    """Cold start: encode every prompt on text_device while the renderer loads on
+    render_device. This is the FV-014 loader, kept unchanged as the baseline."""
     from concurrent.futures import ThreadPoolExecutor
 
-    import torch
-    from ltx_video.inference import load_image_to_tensor_with_resize_and_crop, seed_everething
-    from ltx_video.pipelines.pipeline_ltx_video import ConditioningItem
-    from ltx_video.utils.skip_layer_strategy import SkipLayerStrategy
-
-    def synchronize():
-        if render_device.type == "cuda":
-            torch.cuda.synchronize(render_device)
-
     started = time.perf_counter()
-    seed_everething(spec["seed"])
     with ThreadPoolExecutor(max_workers=1) as pool:
-        text_job = pool.submit(encode_ltx_prompts, files, spec["prompt"], text_device, text_dtype)
+        text_job = pool.submit(encode_ltx_prompts, files, prompts, text_device, text_dtype)
         if text_device == render_device:
             text_job.result()
         multiscale, pipeline = load_ltx_renderer(files, render_device, render_dtype)
         render_loaded = time.perf_counter()
         print(f"Render models loaded in {render_loaded - started:.1f}s ({render_dtype})", flush=True)
-        (positive, negative), text_timings = text_job.result()
+        embeddings, text_timings = text_job.result()
     encoded = time.perf_counter()
     print(f"Text ready after {encoded - started:.1f}s: {json.dumps(text_timings)}", flush=True)
-    prompt_embeds, prompt_mask = (tensor.to(render_device) for tensor in positive)
-    negative_embeds, negative_mask = (tensor.to(render_device) for tensor in negative)
+    timings = {**text_timings, "render_model_loading_seconds": render_loaded - started,
+               "model_loading_wall_seconds": encoded - started}
+    return multiscale, pipeline, embeddings, timings
 
+
+def render_ltx_clip(spec, clip, conditioning, multiscale, pipeline, embeddings, render_device,
+                    render_dtype):
+    """One warm clip: restore the renderer if it was parked, sample both passes, decode."""
+    import torch
+    from ltx_video.inference import seed_everething
+    from ltx_video.pipelines.pipeline_ltx_video import ConditioningItem
+    from ltx_video.utils.skip_layer_strategy import SkipLayerStrategy
+
+    cuda = render_device.type == "cuda"
+
+    def synchronize():
+        if cuda:
+            torch.cuda.synchronize(render_device)
+
+    started = time.perf_counter()
+    if cuda:
+        torch.cuda.reset_peak_memory_stats(render_device)
+    # The previous clip parked the transformer and upsampler in host RAM for decoding.
+    parked = next(pipeline.transformer.parameters()).device != render_device
+    if parked:
+        pipeline.transformer.to(render_device)
+        multiscale.latent_upsampler.to(render_device)
+        synchronize()
+    restored = time.perf_counter()
+    # Seeds are set per clip, so a clip renders the same alone or in a batch.
+    seed_everething(clip["seed"])
     height, width, frames = spec["height"], spec["width"], spec["frames"]
-    media = load_image_to_tensor_with_resize_and_crop(str(image_path), height, width, just_crop=True)
-    conditioning = [ConditioningItem(media, 0, 1.0)]
+    items = [ConditioningItem(ltx_conditioning_media(path, width, height), frame, strength)
+             for path, frame, strength in conditioning]
+    positive, positive_mask = (t.to(render_device) for t in embeddings[clip["prompt"]])
+    negative, negative_mask = (t.to(render_device) for t in embeddings[LTX_NEGATIVE_PROMPT])
+    synchronize()
+    prepared = time.perf_counter()
     steps = len(LTX_RECIPE["first_pass"]["timesteps"]) + len(LTX_RECIPE["second_pass"]["timesteps"])
     marks = []
+    park = {}
 
     def record_step(_pipeline, _step, _timestep, _tensors):
         synchronize()
         marks.append(time.perf_counter())
-        print(f"LTX step {len(marks)}/{steps} at {marks[-1] - encoded:.1f}s", flush=True)
-        if len(marks) == steps and render_device.type == "cuda":
+        print(f"LTX step {len(marks)}/{steps} at {marks[-1] - prepared:.1f}s", flush=True)
+        if len(marks) == steps and cuda:
             # FP32 VAE decoding of 49 frames ran out of memory beside the resident FP32
-            # transformer and upsampler (FV-014 notebook v11). Neither runs again, and upstream
-            # only reads the transformer's config after this, so park both in host RAM.
+            # transformer and upsampler (FV-014 notebook v11). Neither runs again for this
+            # clip, and upstream only reads the transformer's config after this, so park
+            # both in host RAM. The next clip moves them back.
             pipeline.transformer.to("cpu")
             multiscale.latent_upsampler.to("cpu")
             torch.cuda.empty_cache()
+            synchronize()
+            park["seconds"] = time.perf_counter() - marks[-1]
             print(f"Freed render GPU for decoding: {torch.cuda.memory_allocated(render_device)} "
                   "bytes still allocated", flush=True)
         return {}
@@ -539,7 +630,7 @@ def run_ltx(spec, files, image_path, render_device, text_device, render_dtype, t
                                f"in {render_dtype}")
 
     hook = pipeline.transformer.register_forward_hook(check_finite)
-    generator = torch.Generator(device=render_device).manual_seed(spec["seed"])
+    generator = torch.Generator(device=render_device).manual_seed(clip["seed"])
     recipe = json.loads(json.dumps(LTX_RECIPE))
     try:
         with torch.inference_mode():
@@ -547,9 +638,9 @@ def run_ltx(spec, files, image_path, render_device, text_device, render_dtype, t
                 **recipe, skip_layer_strategy=SkipLayerStrategy.AttentionValues, generator=generator,
                 output_type="pt", callback_on_step_end=record_step, height=height, width=width,
                 num_frames=frames, frame_rate=spec["fps"], prompt=None, negative_prompt=None,
-                prompt_embeds=prompt_embeds, prompt_attention_mask=prompt_mask,
-                negative_prompt_embeds=negative_embeds, negative_prompt_attention_mask=negative_mask,
-                media_items=None, conditioning_items=conditioning, is_video=True,
+                prompt_embeds=positive, prompt_attention_mask=positive_mask,
+                negative_prompt_embeds=negative, negative_prompt_attention_mask=negative_mask,
+                media_items=None, conditioning_items=items, is_video=True,
                 vae_per_channel_normalize=True, image_cond_noise_scale=LTX_IMAGE_NOISE,
                 # Upstream offload moves the transformer to the CPU after the first pass and
                 # the second pass then follows it there (FV-014 notebook v10). T5 lives on the
@@ -567,7 +658,20 @@ def run_ltx(spec, files, image_path, render_device, text_device, render_dtype, t
         raise RuntimeError(f"Unexpected LTX output shape {tuple(images.shape)}")
     if not torch.isfinite(images).all().item():
         raise RuntimeError("LTX VAE produced non-finite pixels")
-    return images, marks, text_timings, (render_loaded, encoded, decoded)
+    first = len(LTX_RECIPE["first_pass"]["timesteps"])
+    parked_seconds = park.get("seconds", 0.0)
+    timings = {"host_to_device_seconds": restored - started if parked else 0.0,
+               "conditioning_and_embedding_transfer_seconds": prepared - restored,
+               "first_pass_denoising_seconds": marks[first - 1] - prepared,
+               "upsample_and_second_pass_denoising_seconds": marks[-1] - marks[first - 1],
+               "denoising_seconds": marks[-1] - prepared,
+               "device_to_host_seconds": parked_seconds,
+               "decoding_seconds": decoded - marks[-1] - parked_seconds}
+    memory = None
+    if cuda:
+        memory = {"cuda_peak_allocated_bytes": torch.cuda.max_memory_allocated(render_device),
+                  "cuda_peak_reserved_bytes": torch.cuda.max_memory_reserved(render_device)}
+    return images, timings, memory
 
 
 def write_mp4(images, output, fps):
@@ -581,8 +685,10 @@ def write_mp4(images, output, fps):
             writer.append_data(frame)
 
 
-def render_ltx(spec, output):
-    """First-frame image-to-video with the native distilled two-pass recipe."""
+def render_ltx(spec, work_dir):
+    """Image-to-video with the native distilled two-pass recipe: load once, then render
+    each clip warm. A batch records every clip as it finishes, so one failed clip leaves
+    the others recoverable; a single clip fails the job as before."""
     started = time.perf_counter()
     import torch
 
@@ -604,44 +710,92 @@ def render_ltx(spec, output):
     for index in range(count):
         torch.cuda.reset_peak_memory_stats(index)
     keyframe = verify_input(spec["input"])
-    image_path = Path("/kaggle/input") / keyframe["mount"] / "frame-000000.png"
+    mount = Path("/kaggle/input") / keyframe["mount"]
+    images = {frame["index"]: (mount / frame["file"], frame["width"], frame["height"], frame["sha256"])
+              for frame in spec["input"]["frames"]}
+    conditioning = ltx_clips(spec, images)
     root = attached_model(spec["weights"])
     files = ltx_layout(root)
     resolved = time.perf_counter()
     install_ltx(spec)
     installed = time.perf_counter()
 
-    images, marks, text_timings, stages = run_ltx(
-        spec, files, image_path, render_device, text_device, render_dtype, text_dtype)
-    render_loaded, encoded, decoded = stages
-    write_mp4(images, output, spec["fps"])
-    exported = time.perf_counter()
-    verify_mp4(output, spec["frames"])
-    first = len(LTX_RECIPE["first_pass"]["timesteps"])
-    timings = {**{key: value for key, value in text_timings.items() if key.endswith("_seconds")},
-               "mount_resolution_and_input_verification_seconds": resolved - started,
-               "dependencies_seconds": installed - resolved,
-               "render_model_loading_seconds": render_loaded - installed,
-               "model_loading_wall_seconds": encoded - installed,
-               "first_pass_denoising_seconds": marks[first - 1] - encoded,
-               "upsample_and_second_pass_denoising_seconds": marks[-1] - marks[first - 1],
-               "denoising_seconds": marks[-1] - encoded,
-               "decoding_seconds": decoded - marks[-1],
-               "export_seconds": exported - decoded,
-               "verification_seconds": time.perf_counter() - exported}
-    memory = {"device": properties.name, "device_memory_bytes": properties.total_memory,
-              "compute_capability": list(torch.cuda.get_device_capability(render_device)),
-              "visible_cuda_devices": count, "render_dtype": str(render_dtype),
-              "text_dtype": str(text_dtype), "peak_host_rss_bytes": peak_host_rss_bytes(),
-              "cuda_peak_allocated_bytes": {str(i): torch.cuda.max_memory_allocated(i) for i in range(count)},
-              "cuda_peak_reserved_bytes": {str(i): torch.cuda.max_memory_reserved(i) for i in range(count)}}
-    runtime = {"steps_completed": len(marks), "recipe": LTX_RECIPE, "torch": str(torch.__version__),
-               "cuda": torch.version.cuda, "diffusers": version("diffusers"),
-               "transformers": version("transformers"), "ltx_video_code": spec["code_revision"],
-               "conditioning": {"frame": 0, "strength": 1.0, "image_cond_noise_scale": LTX_IMAGE_NOISE},
-               "negative_prompt": LTX_NEGATIVE_PROMPT, "prompt_enhancement": False,
-               "text_device": str(text_device), "render_device": str(render_device)}
-    return timings, memory, runtime, keyframe
+    batch = bool(spec.get("batch"))
+    clips = spec["clips"]
+    manifest = {"job": spec, "input": keyframe, "fps": spec["fps"], "status": "loading",
+                "output": None if batch else clips[0]["output"],
+                "clips": [{"index": n, "output": c["output"], "mode": c["mode"], "seed": c["seed"],
+                           "status": "pending"} for n, c in enumerate(clips, 1)]}
+    timings = {"mount_resolution_and_input_verification_seconds": resolved - started,
+               "dependencies_seconds": installed - resolved}
+
+    def save():
+        manifest["timings"] = timings
+        (work_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    save()
+    multiscale, pipeline, embeddings, load_timings = load_ltx(
+        spec, files, [clip["prompt"] for clip in clips], render_device, text_device,
+        render_dtype, text_dtype)
+    timings.update({k: v for k, v in load_timings.items() if k.endswith("_seconds")})
+    manifest["status"] = "rendering"
+    save()
+    for entry, clip, items in zip(manifest["clips"], clips, conditioning):
+        clip_started = time.perf_counter()
+        output = work_dir / clip["output"]
+        try:
+            video, clip_timings, clip_memory = render_ltx_clip(
+                spec, clip, items, multiscale, pipeline, embeddings, render_device, render_dtype)
+            exported = time.perf_counter()
+            write_mp4(video, output, spec["fps"])
+            del video
+            written = time.perf_counter()
+            verify_mp4(output, spec["frames"])
+            with output.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            entry.update(status="ok", sha256=digest, bytes=output.stat().st_size,
+                         memory=clip_memory,
+                         timings={**clip_timings, "export_seconds": written - exported,
+                                  "verification_seconds": time.perf_counter() - written,
+                                  "clip_seconds": time.perf_counter() - clip_started})
+            print(f"Clip {entry['index']} done: {json.dumps(entry['timings'])}", flush=True)
+        except Exception as error:  # noqa: BLE001 - recorded per clip, re-raised when single
+            if output.exists():
+                output.unlink()
+            entry.update(status="failed", error=f"{type(error).__name__}: {error}"[:2000],
+                         timings={"clip_seconds": time.perf_counter() - clip_started})
+            torch.cuda.empty_cache()
+            print(f"Clip {entry['index']} failed: {entry['error']}", flush=True)
+            if not batch:
+                manifest["status"] = "failed"
+                save()
+                raise
+        save()
+    finished = [entry for entry in manifest["clips"] if entry["status"] == "ok"]
+    manifest["status"] = "ok" if len(finished) == len(clips) else "partial"
+    warm = [entry["timings"]["clip_seconds"] for entry in finished[1:]]
+    timings["first_clip_seconds"] = finished[0]["timings"]["clip_seconds"] if finished else None
+    timings["warm_clip_seconds_mean"] = sum(warm) / len(warm) if warm else None
+    manifest["memory"] = {
+        "device": properties.name, "device_memory_bytes": properties.total_memory,
+        "compute_capability": list(torch.cuda.get_device_capability(render_device)),
+        "visible_cuda_devices": count, "render_dtype": str(render_dtype),
+        "text_dtype": str(text_dtype), "peak_host_rss_bytes": peak_host_rss_bytes(),
+        "cuda_peak_allocated_bytes": {str(i): torch.cuda.max_memory_allocated(i) for i in range(count)},
+        "cuda_peak_reserved_bytes": {str(i): torch.cuda.max_memory_reserved(i) for i in range(count)}}
+    manifest["runtime"] = {
+        "recipe": LTX_RECIPE, "torch": str(torch.__version__), "cuda": torch.version.cuda,
+        "diffusers": version("diffusers"), "transformers": version("transformers"),
+        "ltx_video_code": spec["code_revision"], "image_cond_noise_scale": LTX_IMAGE_NOISE,
+        "conditioning_resample": "lanczos_to_output_size",
+        "negative_prompt": LTX_NEGATIVE_PROMPT, "prompt_enhancement": False,
+        "text_device": str(text_device), "render_device": str(render_device),
+        "prompts_encoded": load_timings["prompts_encoded"]}
+    timings["worker_seconds"] = time.perf_counter() - started
+    save()
+    print(json.dumps(timings), flush=True)
+    if not finished:
+        raise RuntimeError("No clip of the batch rendered")
 
 
 def preflight_ltx(spec, work_dir):
@@ -666,7 +820,7 @@ def preflight_ltx(spec, work_dir):
 
     if torch.cuda.is_available():
         raise RuntimeError("CPU preflight unexpectedly received a CUDA accelerator")
-    _outputs, text = encode_ltx_prompts(files, "A girl blinks and her hair sways.",
+    _outputs, text = encode_ltx_prompts(files, ["A girl blinks and her hair sways."],
                                         torch.device("cpu"), torch.bfloat16)
     encoded = time.perf_counter()
     multiscale, pipeline = load_ltx_renderer(files, torch.device("cpu"), torch.bfloat16)
@@ -752,20 +906,18 @@ def main(spec, work_dir):
         (preflight_ltx if spec["adapter"] == "ltx-native" else preflight)(spec, work_dir)
         return
 
+    if spec["adapter"] == "ltx-native":
+        render_ltx(spec, work_dir)
+        return
+
     started = time.perf_counter()
     output = work_dir / "video.mp4"
-    keyframe = None
-    if spec["adapter"] == "ltx-native":
-        timings, memory, runtime, keyframe = render_ltx(spec, output)
-    else:
-        timings, memory, runtime = render_gpu(spec, output)
+    timings, memory, runtime = render_gpu(spec, output)
     if not output.is_file() or output.stat().st_size == 0:
         raise RuntimeError("The renderer did not produce an MP4")
     timings["worker_seconds"] = time.perf_counter() - started
     manifest = {"job": spec, "timings": timings, "memory": memory, "runtime": runtime,
                 "fps": spec.get("fps", 16), "output": output.name}
-    if keyframe:
-        manifest["input"] = keyframe
     (work_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(json.dumps(timings), flush=True)
 

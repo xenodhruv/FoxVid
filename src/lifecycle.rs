@@ -56,6 +56,11 @@ impl Job {
         self.kernel.ends_with(&format!("/{}", self.job_id))
     }
 
+    /// A multi-clip generation job: outputs clip-NN.mp4 and a manifest with per-clip status.
+    pub(crate) fn batch(&self) -> bool {
+        self.kind == "generate" && self.spec["batch"] == true
+    }
+
     fn owner(&self) -> &str {
         self.kernel.split_once('/').expect("validated kernel").0
     }
@@ -84,6 +89,7 @@ impl Job {
             "smoke" => ("smoke.json", r"^smoke\.json$"),
             "preflight" => ("preflight.json", r"^preflight\.json$"),
             "tpu_probe" | "tpu_diagnostic" => ("probe.json", r"^probe\.json$"),
+            _ if self.batch() => ("manifest.json", r"^(clip-\d{2}\.mp4|manifest\.json)$"),
             _ => ("video.mp4", r"^(video\.mp4|manifest\.json)$"),
         }
     }
@@ -635,7 +641,7 @@ pub(crate) fn submit(
     mut spec: Value,
     dry_run: bool,
     confirm_new: bool,
-    image: Option<&Prepared>,
+    images: &[Prepared],
 ) -> Result<Value> {
     let owner = owner
         .filter(|value| slug(value))
@@ -646,13 +652,14 @@ pub(crate) fn submit(
     spec["job_id"] = json!(job_id);
     let kind = spec["kind"].as_str().ok_or("Job kind missing")?;
     let diagnostic = kind == "tpu_diagnostic";
-    if image.is_some() != spec["input"].is_object()
-        || (image.is_some() && kind != "smoke" && kind != "generate")
+    let has_images = !images.is_empty();
+    if has_images != spec["input"].is_object()
+        || (has_images && kind != "smoke" && kind != "generate")
     {
         return Err("Image input is only supported by the transport smoke and generation".into());
     }
     let timeout = match kind {
-        "smoke" if image.is_some() => 300,
+        "smoke" if has_images => 300,
         "smoke" => 120,
         "preflight" => 3600,
         _ => spec["timeout_seconds"]
@@ -736,9 +743,9 @@ pub(crate) fn submit(
         &json!({"job_id": job.job_id, "kernel": job.kernel, "kind": job.kind, "spec": job.spec})
             .to_string(),
     )?;
-    if let Some(image) = image {
+    if has_images {
         // Keep the job ID on every failure so the dataset can be reconciled.
-        input::create(state, &job, &owner, image).map_err(|error| {
+        input::create(state, &job, &owner, images).map_err(|error| {
             let mut tagged = error.downcast::<JobError>().unwrap_or_else(|other| {
                 Box::new(JobError {
                     code: "input_staging_failed",
@@ -799,12 +806,19 @@ pub(crate) fn fetch(
     let version = version(state, job)?;
     let reference = format!("{}/{version}", job.kernel);
     let started = Instant::now();
+    let mut failed = None;
     loop {
         let run = remote_status(&reference)?;
         if run.status == "complete" {
             break;
         }
         let details = json!({"status": run.status, "version": version, "output": run.output});
+        if run.terminal() && job.batch() {
+            // A batch writes each finished clip and its manifest entry as it goes, so a
+            // failed run may still hold verified clips. Recovery is attempted below.
+            failed = Some(details);
+            break;
+        }
         if run.terminal() {
             return Err(job.error(
                 "job_failed",
@@ -862,8 +876,30 @@ pub(crate) fn fetch(
         "--file-pattern",
         pattern,
     ])
-    .map_err(|e| provider_error(e, "fetch_output"))?;
-    let required = if job.kind == "generate" {
+    .map_err(|e| provider_error(e, "fetch_output"))
+    .or_else(|e| {
+        if failed.is_some() {
+            Ok(String::new())
+        } else {
+            Err(e)
+        }
+    })?;
+    let unrecoverable = |failed: &Value| {
+        job.error(
+            "job_failed",
+            format!(
+                "Kaggle ended this batch with status {} and no verified clip was recovered. Check logs.",
+                failed["status"].as_str().unwrap_or_default()
+            ),
+            failed.clone(),
+        )
+    };
+    if let Some(failed) = &failed
+        && !usable_file(&scratch.0.join("manifest.json"))?
+    {
+        return Err(unrecoverable(failed));
+    }
+    let required = if job.kind == "generate" && !job.batch() {
         &[expected, "manifest.json"][..]
     } else {
         &[expected][..]
@@ -911,7 +947,12 @@ pub(crate) fn fetch(
     if job.kind == "generate" {
         let manifest: Value =
             serde_json::from_reader(File::open(scratch.0.join("manifest.json"))?)?;
-        if manifest["job"]["job_id"] != job.job_id || manifest["output"] != expected {
+        let output_matches = if job.batch() {
+            manifest["clips"].is_array()
+        } else {
+            manifest["output"] == expected
+        };
+        if manifest["job"]["job_id"] != job.job_id || !output_matches {
             return Err(job.error(
                 "invalid_manifest",
                 "Render manifest does not match this job",
@@ -926,6 +967,25 @@ pub(crate) fn fetch(
                 "Preview deletion of the temporary input dataset with foxvid cleanup JOB, then add --confirm."
             );
         }
+        if job.batch() {
+            let clips =
+                recover_clips(job, &manifest, &scratch.0, &dir, output.as_deref(), version)?;
+            let complete = clips.iter().filter(|c| c["status"] == "ok").count();
+            if let Some(failed) = &failed
+                && complete == 0
+            {
+                return Err(unrecoverable(failed));
+            }
+            response["status"] = json!(if complete == clips.len() && failed.is_none() {
+                "complete"
+            } else {
+                "partial"
+            });
+            if let Some(failed) = &failed {
+                response["provider_status"] = failed["status"].clone();
+            }
+            response["clips"] = json!(clips);
+        }
         publish_file(&scratch.0.join("manifest.json"), &dir.join("manifest.json"))?;
     }
     if keep_diagnostics {
@@ -938,9 +998,13 @@ pub(crate) fn fetch(
             }
         }
     }
-    let result = output.unwrap_or_else(|| dir.join(expected));
-    publish_file(&scratch.0.join(expected), &result)?;
-    response["output"] = json!(result);
+    if job.batch() {
+        response["output"] = json!(dir.join("manifest.json"));
+    } else {
+        let result = output.unwrap_or_else(|| dir.join(expected));
+        publish_file(&scratch.0.join(expected), &result)?;
+        response["output"] = json!(result);
+    }
     if !keep_diagnostics
         && !job.legacy()
         && job.kernel.ends_with("/foxvid")
@@ -949,6 +1013,61 @@ pub(crate) fn fetch(
         remove_metadata(state, job, &mut response)?;
     }
     Ok(response)
+}
+
+/// Check each clip the worker reports as finished against the job and its recorded
+/// SHA-256, then publish it. `output`, when given, is an existing folder for the clips.
+fn recover_clips(
+    job: &Job,
+    manifest: &Value,
+    scratch: &Path,
+    dir: &Path,
+    output: Option<&Path>,
+    version: u32,
+) -> Result<Vec<Value>> {
+    let requested = job.spec["clips"].as_array().ok_or("Batch clips missing")?;
+    let reported = manifest["clips"]
+        .as_array()
+        .ok_or("Manifest clips missing")?;
+    if let Some(folder) = output
+        && !folder.is_dir()
+    {
+        return Err(job.error(
+            "output_not_folder",
+            "For a batch, --output must be an existing folder",
+            json!({"path": folder}),
+        ));
+    }
+    let mut result = Vec::new();
+    for (index, clip) in requested.iter().enumerate() {
+        let name = clip["output"].as_str().ok_or("Clip output missing")?;
+        let entry = reported.get(index).filter(|entry| entry["output"] == name);
+        let Some(entry) = entry.filter(|entry| entry["status"] == "ok") else {
+            result.push(json!({
+                "index": index + 1, "output": name,
+                "status": entry.map_or(json!("missing"), |e| e["status"].clone()),
+                "error": entry.map_or(Value::Null, |e| e["error"].clone()),
+            }));
+            continue;
+        };
+        let path = scratch.join(name);
+        require_artifact(job, &path, version)?;
+        let digest = crate::image::sha256_hex(&fs::read(&path)?);
+        if entry["sha256"] != digest.as_str() {
+            return Err(job.error(
+                "invalid_manifest",
+                format!("{name} differs from the SHA-256 recorded by the worker"),
+                json!({"version": version}),
+            ));
+        }
+        let destination = output.map_or_else(|| dir.join(name), |folder| folder.join(name));
+        publish_file(&path, &destination)?;
+        result.push(json!({
+            "index": index + 1, "output": destination, "status": "ok",
+            "sha256": digest, "mode": clip["mode"], "seed": clip["seed"],
+        }));
+    }
+    Ok(result)
 }
 
 fn publish_file(source: &Path, destination: &Path) -> Result<()> {
@@ -1090,6 +1209,8 @@ fn cleanup_input(state: &Path, job: &Job, confirm: bool, discard: bool) -> Resul
             let saved = dir.join("input-verified").is_file();
             match (run.status.as_str(), saved, discard) {
                 ("complete", true, _) => "retrieved_and_verified".to_owned(),
+                // A failed batch whose finished clips were fetched and verified.
+                (status, true, _) if job.batch() => format!("partial_retrieved_after_{status}"),
                 (status, _, true) => format!("discarded_after_{status}"),
                 (status, _, false) => {
                     return Err(retained(&format!(

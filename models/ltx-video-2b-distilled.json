@@ -1,6 +1,7 @@
 {
   "id": "ltx-video-2b-distilled",
   "mode": "image-to-video",
+  "conditioning": ["first", "first-last", "keyframes"],
   "license": "LTX-Video Open Weights 0.X; text encoder terms per docs/MODELS.md",
   "defaults": {
     "width": 576,

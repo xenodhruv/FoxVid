@@ -39,7 +39,20 @@ $run = .\target\debug\foxvid.exe generate --model ltx-video-2b-distilled --image
 .\target\debug\foxvid.exe cleanup $run.job_id --confirm
 ```
 
-LTX uses its fixed distilled schedule, so it takes no `--steps`. Defaults are 576 × 384, 49 frames, 24 fps and seed 42.
+LTX uses its fixed distilled schedule, so it takes no `--steps`. Defaults are 576 × 384, 49 frames, 24 fps and seed 42. Add `--end end.png` to anchor the last frame and `--keyframe 24=middle.png` (repeatable) for intermediate frames. All keyframes need the output aspect ratio and the same size; nothing is cropped.
+
+To render several clips with one model load, describe them in a JSON file and run `foxvid batch clips.json`:
+
+```json
+{"width": 736, "height": 416, "pad_to": "1679x949", "background": "645060",
+ "clips": [
+  {"prompt": "She smiles", "seed": 42, "image": "start.png"},
+  {"prompt": "She smiles", "seed": 42, "image": "start.png", "end": "end.png"},
+  {"prompt": "She smiles", "seed": 42, "image": "start.png", "keyframes": {"24": "middle.png"}, "end": "end.png"}
+ ]}
+```
+
+`fetch` returns each clip, and recovers the finished ones if a later clip fails. See [keyframes and batches](docs/ARCHITECTURE.md#keyframe-conditioning-and-warm-batches).
 
 Generation requires a pinned Kaggle package and uses one remote job per render. `generate --timeout-seconds` sets Kaggle's execution cap and defaults to 600 seconds. The example sets a longer cap for the measured 480p profile. `generate --dry-run` shows the exact request, accelerator and cap before submission.
 

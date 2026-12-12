@@ -66,52 +66,108 @@ def build_package(root):
 
 @unittest.skipIf(torch is None, "LTX pipeline dependencies are not installed")
 class LtxPipelineTests(unittest.TestCase):
-    def test_first_frame_two_pass_render_writes_a_verified_mp4(self):
+    def setUp(self):
+        self.worker = runpy.run_path(str(WORKER))
+        self.scratch = tempfile.TemporaryDirectory()
+        root = Path(self.scratch.name) / "package"
+        root.mkdir()
+        build_package(root)
+        # The fixture replaces the pinned production sizes; names and layout stay the same.
+        self.worker["LTX_FILES"].clear()
+        self.worker["LTX_FILES"].update({name: ((root / name).stat().st_size, "") for name in (
+            "ltxv-2b-0.9.8-distilled.safetensors", "ltxv-spatial-upscaler-0.9.8.safetensors",
+            "text_encoder/model-00001-of-00002.safetensors",
+            "text_encoder/model-00002-of-00002.safetensors")})
+        self.files = self.worker["ltx_layout"](root)
+
+    def tearDown(self):
+        self.scratch.cleanup()
+
+    def keyframes(self):
         from PIL import Image
 
-        worker = runpy.run_path(str(WORKER))
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch) / "package"
-            root.mkdir()
-            build_package(root)
-            # The fixture replaces the pinned production sizes; names and layout stay the same.
-            worker["LTX_FILES"].clear()
-            worker["LTX_FILES"].update({name: ((root / name).stat().st_size, "") for name in (
-                "ltxv-2b-0.9.8-distilled.safetensors", "ltxv-spatial-upscaler-0.9.8.safetensors",
-                "text_encoder/model-00001-of-00002.safetensors",
-                "text_encoder/model-00002-of-00002.safetensors")})
-            files = worker["ltx_layout"](root)
-            keyframe = Path(scratch) / "keyframe.png"
-            Image.new("RGB", (384, 256), (240, 200, 180)).save(keyframe)
-            spec = {"prompt": "A girl blinks.", "seed": 42, "width": 288, "height": 192,
-                    "frames": 17, "fps": 24}
-            cpu = torch.device("cpu")
-            from unittest.mock import patch
-            from ltx_video.pipelines.pipeline_ltx_video import LTXMultiScalePipeline
+        paths = []
+        for n, color in enumerate(((240, 200, 180), (60, 90, 200), (30, 160, 70))):
+            path = Path(self.scratch.name) / f"key-{n}.png"
+            Image.new("RGB", (432, 288), color).save(path)
+            paths.append(path)
+        return paths
 
-            calls = []
-            original = LTXMultiScalePipeline.__call__
+    def test_warm_batch_renders_first_last_and_keyframe_clips_independently(self):
+        from unittest.mock import patch
+        from ltx_video.pipelines.pipeline_ltx_video import LTXMultiScalePipeline
 
-            def spy(pipeline, *args, **kwargs):
-                calls.append(kwargs)
-                return original(pipeline, *args, **kwargs)
+        start, middle, end = self.keyframes()
+        spec = {"width": 288, "height": 192, "frames": 17, "fps": 24}
+        clips = [
+            {"prompt": "A girl blinks.", "seed": 42, "conditioning": [(start, 0, 1.0)]},
+            {"prompt": "A girl smiles.", "seed": 43, "conditioning": [(start, 0, 1.0), (end, 16, 1.0)]},
+            {"prompt": "A girl blinks.", "seed": 44,
+             "conditioning": [(start, 0, 1.0), (middle, 8, 1.0), (end, 16, 1.0)]},
+        ]
+        cpu = torch.device("cpu")
+        calls = []
+        original = LTXMultiScalePipeline.__call__
 
-            with patch.object(LTXMultiScalePipeline, "__call__", spy):
-                images, marks, text, _stages = worker["run_ltx"](
-                    spec, files, keyframe, cpu, cpu, torch.float32, torch.bfloat16)
-            # Upstream offload moves the second pass off the GPU (notebook v10 failure).
-            self.assertIs(calls[0]["offload_to_cpu"], False)
-            self.assertIs(calls[0]["enhance_prompt"], False)
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(tuple(images.shape), (1, 3, 17, 192, 288))
-            self.assertEqual(len(marks), 10)
-            self.assertEqual(text["text_dtype"], "torch.bfloat16")
-            output = Path(scratch) / "video.mp4"
-            worker["write_mp4"](images, output, 24)
-            worker["verify_mp4"](output, 17)
+        def spy(pipeline, *args, **kwargs):
+            calls.append(kwargs)
+            return original(pipeline, *args, **kwargs)
+
+        multiscale, pipeline, embeddings, timings = self.worker["load_ltx"](
+            spec, self.files, [c["prompt"] for c in clips], cpu, cpu, torch.float32, torch.bfloat16)
+        # Two distinct prompts plus the shared negative prompt, encoded once each.
+        self.assertEqual(timings["prompts_encoded"], 3)
+        self.assertEqual(len(embeddings), 3)
+        outputs = []
+        with patch.object(LTXMultiScalePipeline, "__call__", spy):
+            for clip in clips:
+                images, clip_timings, _memory = self.worker["render_ltx_clip"](
+                    spec, clip, clip["conditioning"], multiscale, pipeline, embeddings, cpu,
+                    torch.float32)
+                self.assertEqual(tuple(images.shape), (1, 3, 17, 192, 288))
+                self.assertGreater(clip_timings["denoising_seconds"], 0)
+                outputs.append(images)
+            # Rendering clip 2 alone again gives the same pixels: seeds and inputs are per clip.
+            again, _timings, _memory = self.worker["render_ltx_clip"](
+                spec, clips[1], clips[1]["conditioning"], multiscale, pipeline, embeddings, cpu,
+                torch.float32)
+        self.assertTrue(torch.equal(again, outputs[1]))
+        self.assertFalse(torch.equal(outputs[0], outputs[1]))
+        # Upstream offload moves the second pass off the GPU (notebook v10 failure).
+        self.assertTrue(all(call["offload_to_cpu"] is False for call in calls))
+        self.assertTrue(all(call["enhance_prompt"] is False for call in calls))
+        frames = [[item.media_frame_number for item in call["conditioning_items"]] for call in calls]
+        self.assertEqual(frames[:3], [[0], [0, 16], [0, 8, 16]])
+        for call in calls:
+            for item in call["conditioning_items"]:
+                self.assertEqual(tuple(item.media_item.shape), (1, 3, 1, 192, 288))
+        output = Path(self.scratch.name) / "clip-03.mp4"
+        self.worker["write_mp4"](outputs[2], output, 24)
+        self.worker["verify_mp4"](output, 17)
+
+    def test_clip_validation_rejects_bad_frames_hashes_and_aspect(self):
+        start, middle, end = self.keyframes()
+        images = {0: (start, 432, 288, "a"), 1: (end, 432, 288, "b"), 2: (middle, 400, 288, "c")}
+        spec = {"width": 288, "height": 192, "frames": 17}
+
+        def clip(*items, mode="keyframes"):
+            return {"output": "clip-01.mp4", "mode": mode, "conditioning": [
+                {"frame": f, "image": i, "sha256": h, "strength": 1.0} for f, i, h in items]}
+
+        ok = clip((0, 0, "a"), (16, 1, "b"), mode="first-last")
+        self.assertEqual(self.worker["ltx_clips"](dict(spec, clips=[ok]), images),
+                         [[(start, 0, 1.0), (end, 16, 1.0)]])
+        for bad, message in (
+                (clip((8, 0, "a")), "start at 0"),
+                (clip((0, 0, "a"), (17, 1, "b")), "strictly"),
+                (clip((0, 0, "a"), (8, 1, "b"), (8, 1, "b")), "strictly"),
+                (clip((0, 0, "a"), (16, 1, "x")), "verified image"),
+                (clip((0, 0, "a"), (8, 2, "c")), "aspect")):
+            with self.assertRaisesRegex(ValueError, message):
+                self.worker["ltx_clips"](dict(spec, clips=[bad]), images)
 
     def test_layout_rejects_a_wrong_size(self):
-        worker = runpy.run_path(str(WORKER))
+        worker = self.worker
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             for name in (*worker["LTX_FILES"], *worker["LTX_SMALL_FILES"]):

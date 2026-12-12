@@ -107,6 +107,14 @@ fn main() {
             if mode == "input_denied" && remote.join("dataset.id").exists() {
                 denied();
             }
+            // FV-014: a fresh dataset that the owner inventory lists answered 403 once.
+            if mode.ends_with("status_403_once")
+                && remote.join("dataset").is_dir()
+                && !remote.join("status-denied-once").exists()
+            {
+                fs::write(remote.join("status-denied-once"), "").unwrap();
+                denied();
+            }
             if !remote.join("dataset").is_dir() {
                 // Live Kaggle answers 403 for a private slug that does not exist.
                 if mode == "input_absent_403" {
@@ -202,7 +210,16 @@ fn main() {
             println!("Kernel version {version} successfully pushed.");
         }
         ("kernels", "status") => {
-            println!("{} has status \"KernelWorkerStatus.COMPLETE\"", args[2]);
+            let status = if mode.starts_with("batch_error") { "ERROR" } else { "COMPLETE" };
+            println!("{} has status \"KernelWorkerStatus.{status}\"", args[2]);
+        }
+        ("kernels", "output") if arg("--file-pattern").contains("clip-") => {
+            assert_eq!(arg("--file-pattern"), r"^(clip-\d{2}\.mp4|manifest\.json)$");
+            let target = PathBuf::from(arg("-p"));
+            for entry in fs::read_dir(remote.join("outputs")).unwrap() {
+                let entry = entry.unwrap();
+                fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+            }
         }
         ("kernels", "output") => {
             let name = if arg("--file-pattern") == r"^probe\.json$" {
