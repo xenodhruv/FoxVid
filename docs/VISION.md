@@ -1,6 +1,8 @@
 # Vision
 
-FoxVid gives people and AI agents a headless command for generating video on remote hardware. The first milestone is a retrieved, decodable MP4 generated from a pinned public Kaggle Model.
+FoxVid gives people and AI agents a headless command for generating short shots on remote hardware. The priority is faithful motion from supplied artwork, especially anime. Preserve identity, linework, costume, lighting and composition. Story, layout, keyframe creation, editing and sound stay in other tools.
+
+Aim for editable 2–5 second shots, eventually at 720p or above. Measure [accepted shots per provider hour](BENCHMARKS.md#artwork-acceptance-target). The verified Wan text-to-video profile remains a regression reference.
 
 ## Goals
 

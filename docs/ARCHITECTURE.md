@@ -30,3 +30,14 @@ The Wan worker creates a temporary environment with system packages and without 
 Reuse requires the authenticated owner, a private notebook with matching managed source, its numeric notebook ID, and an idle run. The submitted version comes from Kaggle's push response. Reuse does not query the speculative next version because that read can be denied even when there is no such version. The local lock and manual draft check cannot guard against changes made concurrently outside FoxVid.
 
 The local runtime has no model weights or ML stack. The publication and adapter contracts are in [Models](MODELS.md). [Kaggle CLI kernel operations](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels.md)
+
+Explicit credential failures take precedence over ambiguous 403s during discovery. Renew a stale session through `uvx --with six kaggle auth login --force`, then reconcile any pending intent. Never replay a push on an authentication error.
+
+For historical TPU jobs, `fetch` reads the exact notebook/version and checks the report format, kind, job ID and requested accelerator before saving. Read `probe_status` separately from provider completion. A copied script can repeat a job marker across notebooks. Keep external evidence separate by provider ID and version. For missing history, recover only against matching ownership, original intent and exact source. Block on conflicts.
+
+## Proposed private image input
+
+- Validate dimensions, decoded size, model-specific frame grid and ordered unique frame indices. Frame zero is the first image. The last timestamp is (frames − 1) / fps. Record normalized image hashes, transforms, indices and strengths. Never silently crop.
+- Persist creation intent and a random resource nonce before upload. Use a new private per-job dataset with sanitized filenames and stripped metadata. Never reuse a colliding slug. Bind authenticated owner, provider ID, version and inventory to the job. Require bounded readiness and private visibility before submission. Verify the mounted bytes before inference. Reject unverified attachment semantics.
+- Keep artwork, paths and secrets out of source, logs, public packages and output manifests. Check provider retention and prior-version exposure before accepting real artwork. Private deletion cannot guarantee historical erasure.
+- On interruption reconcile by recorded identity and inventory. Quarantine ambiguous creates. Retain inputs through active runs and recovery. After verified retrieval or explicit discard of a failed or abandoned job, recheck ownership, privacy, version and dependencies. Preview deletion, require confirmation, and record the outcome. A denied read cannot prove deletion.

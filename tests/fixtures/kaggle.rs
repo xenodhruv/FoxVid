@@ -24,6 +24,10 @@ fn main() {
             println!("- username: {owner}\n- auth_method: OAUTH");
         }
         ("kernels", "pull") => {
+            if mode == "expired" {
+                eprintln!("Authentication required to call the Kaggle API.");
+                denied();
+            }
             if args[2] != "fixture-owner/foxvid" || !remote.join("run.py").exists() {
                 denied();
             }
@@ -83,6 +87,11 @@ fn main() {
         }
         ("kernels", "status") => {
             println!("{} has status \"KernelWorkerStatus.COMPLETE\"", args[2]);
+        }
+        ("kernels", "output") => {
+            assert_eq!(args[2], "fixture-owner/foxvid/5");
+            assert_eq!(arg("--file-pattern"), r"^probe\.json$");
+            fs::copy(remote.join("probe.json"), PathBuf::from(arg("-p")).join("probe.json")).unwrap();
         }
         ("kernels", "logs") => {
             assert_eq!(args[2], "fixture-owner/foxvid/2");

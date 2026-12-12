@@ -63,3 +63,21 @@ Managed notebook version 4 completed on 12 December 2026 (IST). It used the same
 The worker verified PyTorch `EFFICIENT_ATTENTION` for self- and cross-attention with 14,040 video tokens and selected it for the Wan transformer. A dense FP32 self-attention scores tensor alone would be about 8.8 GiB at that shape. All 50 steps ran. The FP32 latent ranges at steps 1, 25 and 50 were respectively [−4.50, 4.85], [−3.79, 3.78] and [−3.83, 4.53]. The FP16 transformer used one of the two T4s, with the same CUDA and Python ML versions as v3. Peak worker RSS was **15.74 GiB**, with **3.34 GiB** CUDA allocated and **3.87 GiB** reserved on the selected device.
 
 The first status check saw `RUNNING` within 28 s of local job creation, which bounds queue and submission time together. FoxVid observed `COMPLETE` within 24 min 34 s of local creation. Counting both cards across that full interval gives an upper bound of about **49.1 device-minutes** for the observed job. The provider execution cap was 25 minutes, or 50 device-minutes across the two cards. Kaggle's displayed GPU quota went from **29.91 h to 29.56 h** remaining, a **0.35 h** charge at its reporting precision. TPU quota stayed unchanged. The managed notebook was ready to reuse afterward.
+
+## Allocation evidence
+
+Read-only review of three completed private Kaggle **script** runs. Worker times cover inventory only.
+
+| Run | Request evidence | Worker time | Result |
+| --- | --- | ---: | --- |
+| Managed v5 | Explicit shape, no pin policy | 0.095 s | CPU only |
+| Managed v6 | Explicit shape, latest policy | 0.117 s | CPU only |
+| Temporary v1 | Original flags unconfirmed | 0.096 s | CPU only |
+
+All three stored configurations report TPU enabled, GPU disabled, `TpuV5E8` and the same standard Python image digest (prefix `7de5e1496c56`). Reports show four CPU cores, CPU PyTorch, no libtpu or visible accelerator devices, empty stages and `no_tpu_allocated`. No hardware benchmark ran. Both managed reports matched their saved hashes on retrieval.
+
+Offline interception of the installed Kaggle CLI 2.2.5 / SDK 0.1.39 save request reconstructed from managed job files showed private scripts with TPU enabled, GPU disabled, `TpuV5E8`, internet enabled, 600 seconds and no explicit Docker image. Neither script carries notebook metadata. The client lacks [PR 1219](https://github.com/Kaggle/kaggle-cli/pull/1219/files), but neither reconstruction contains the stale selectors it removes. The stored digest does not establish the cause. [Issue 1197](https://github.com/Kaggle/kaggle-cli/issues/1197) describes a related failure. [Kernel metadata](https://github.com/Kaggle/kaggle-cli/blob/main/docs/kernels_metadata.md) distinguishes script and notebook formats. Notebook-format execution remains untested.
+
+## Artwork acceptance target
+
+Use private artwork and a stationary shot with a blink, breathing and slight hair movement. Reject drift in face, costume, linework, palette, light, background or framing, broken motion and clips needing repair. Count accepted shots per provider hour including failures. Separate queue, startup, component load, text/image encoding, compilation, denoising, decoding, retrieval, warm reuse, memory peaks and quota.
