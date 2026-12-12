@@ -75,6 +75,30 @@ FV-012 ran on 12 December 2026 using a 64 × 48 synthetic geometric PNG, not art
 
 The OAuth login renewed at 14:39 IST was valid for both attempts. The previous login stopped working within about three hours, not 12.
 
+## First LTX image-to-video clip
+
+FV-014, managed notebook version 12, 12 December 2026, `NvidiaTeslaT4` (two Tesla T4, compute capability 7.5), PyTorch 2.11.0+cu130. Input: a disposable synthetic flat anime-style 576 × 384 keyframe drawn by script, carried through a private per-job dataset and verified by SHA-256 in the worker. Prompt: "The anime girl blinks slowly and smiles softly while her long purple hair sways gently in a light breeze, subtle breathing, static camera". Seed 42, native distilled two-pass recipe, 49 frames at 24 fps.
+
+| Stage | Seconds |
+| --- | --- |
+| Mount resolution and input verification | 8.5 |
+| Dependencies (worker venv) | 18.0 |
+| T5 load on `cuda:1` (FP16, parallel with render load) | 124.0 |
+| Render model load on `cuda:0` (FP32) | 80.2 |
+| Model loading wall time | 153.6 |
+| Prompt encoding (`cuda:1`) | 1.3 |
+| First pass, 7 steps at 352 × 224 | 8.5 |
+| Upsample and second pass, 3 steps at 704 × 448 | 8.2 |
+| VAE decoding | 14.0 |
+| Export and verification | 1.3 |
+| Worker total | 212.1 |
+
+Kaggle showed RUNNING 21 s after the push and COMPLETE about 7.7 minutes later. Submit to retrieved MP4 took about 8.1 minutes. Peak CUDA allocation was 12.78 GiB on `cuda:0` and 10.99 GiB on `cuda:1`; peak worker RSS 11.94 GiB. GPU quota went from 0.13 h to 0.19 h used (about 3.6 minutes). FV-014 used 0.19 h in total over three GPU runs, and no TPU.
+
+The retrieved MP4 is H.264 High, yuv420p, 576 × 384, 24 fps, 2.04 s, 49 decoded frames, 581,844 bytes. Visual review of frames 0 to 48: the same character throughout, with no warping or flicker and an unchanged composition. Frame 0 differs from the keyframe by 3.8/255 on average, mostly slight softening of lines and flat fills, and mean colour drifts by under 2/255. Motion is clearly visible: the mouth opens into a repeated happy smile, the side locks sway, and there is a brief squint near frames 13 to 15. Gaps: no full blink, a livelier mouth than "smiles softly", and eye details (lid thickness, highlights) are subtly redrawn from about frame 16.
+
+Earlier attempts: v10 failed at the second pass because upstream `offload_to_cpu` moved sampling to the CPU. v11 completed all 10 steps and ran out of memory in VAE decoding, about 230 MiB short. Each used about 4 minutes of GPU time.
+
 ## LTX package CPU preflight
 
 FV-014, managed notebook version 9, 12 December 2026, Kaggle CPU, PyTorch 2.11.0+cpu. Package `dhruvxkaggle/foxvid-ltx-video-2b-0-9-8-distilled/pytorch/native-safetensors/1` (public, 15 files, 25,895,900,973 bytes). All 10 serving files matched `foxvid-publication.json` and the pinned upstream SHA-256 in [Models](MODELS.md). The mount was offline from the Hub. BF16 T5 encoding, FP32→BF16 loading of the 1,923,385,472-parameter transformer, VAE and upsampler, and conditioning preprocessing passed.

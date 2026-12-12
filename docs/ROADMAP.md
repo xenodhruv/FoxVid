@@ -1,6 +1,6 @@
 # Roadmap
 
-**FV-014 · LTX image-to-video implemented, live run pending.** `generate --model ltx-video-2b-distilled --image` is wired to the private input and the pinned native pipeline. The worker ran end to end offline at 576 × 384 × 49 with tiny random weights. Neon's package passed the mounted CPU preflight and is registered. Image-to-video stays unverified until one T4 render succeeds.
+**FV-014 · First LTX image-to-video clip delivered.** `generate --model ltx-video-2b-distilled --image` rendered a coherent 2 s clip from a synthetic keyframe on two T4s (notebook v12). Prompt adherence (no full blink, a stronger mouth motion than asked) and slight eye-detail drift remain. Real artwork waits on Kaggle's retention terms.
 
 **FV-012 · Private image transport live verified on CPU.** Kaggle does not preserve the dataset version pin. Mounted SHA-256 verification enforces the binding. LTX public redistribution stays blocked (see [Models](MODELS.md#publication-contract-for-neon)). TPU scheduling is a critical unresolved blocker under separate provider escalation.
 
@@ -13,7 +13,7 @@
 | Retrieve the first GPU render | Live verified | Managed notebook v3 completed on T4. The worker ran all 12 denoising steps. FFmpeg independently decoded all 17 frames of the retrieved MP4. Timings, peak memory and quota are in the benchmark. |
 | Validate a usable T4 render profile | Live verified | Managed notebook v4 produced a coherent cat-and-garden clip at 832 × 480. Evidence covers one prompt and seed. The benchmark records attention, latent checks, phase timings and quota. |
 | Private image input transport | Live verified (CPU, synthetic) | Notebook v8 mounted a private per-job dataset, verified both files by SHA-256 and returned the report. Cleanup deleted the dataset, and the owner inventory confirmed it. Kaggle stored the attachment without its version pin. [Evidence](BENCHMARKS.md#private-image-transport) |
-| LTX-Video 2B distilled image-to-video | Package CPU preflight verified; GPU render pending | Native two-pass first-frame adapter on two T4s. Notebook v9 verified every serving hash of the registered package. Image-to-video stays unverified until the T4 render succeeds. [Evidence](BENCHMARKS.md#ltx-package-cpu-preflight) |
+| LTX-Video 2B distilled image-to-video | Live verified (T4 ×2, synthetic keyframe) | Notebook v12 animated a synthetic anime keyframe into a 49-frame 576 × 384 MP4 with stable identity, colours and visible motion. v10 and v11 failed on an offload setting and a decode OOM, both fixed. [Evidence](BENCHMARKS.md#first-ltx-image-to-video-clip) |
 | TPU allocation | Critical blocker | [The post-verification run stalled before execution](BENCHMARKS.md#post-verification-scheduled-control). Ask Kaggle to inspect scheduler placement before requesting another hardware test. |
 
 ## Proposed order for future contracts
