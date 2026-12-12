@@ -64,6 +64,17 @@ The worker verified PyTorch `EFFICIENT_ATTENTION` for self- and cross-attention 
 
 The first status check saw `RUNNING` within 28 s of local job creation, which bounds queue and submission time together. FoxVid observed `COMPLETE` within 24 min 34 s of local creation. Counting both cards across that full interval gives an upper bound of about **49.1 device-minutes** for the observed job. The provider execution cap was 25 minutes, or 50 device-minutes across the two cards. Kaggle's displayed GPU quota went from **29.91 h to 29.56 h** remaining, a **0.35 h** charge at its reporting precision. TPU quota stayed unchanged. The managed notebook was ready to reuse afterward.
 
+## Private image transport
+
+FV-012 ran on 12 December 2026 using a 64 × 48 synthetic geometric PNG, not artwork. The laptop's normalized frame hashed to `f6c2e00c…3b69` (301 bytes), the same as a Linux build of the same commit, so normalization is reproducible across machines.
+
+| Attempt | Observed result |
+| --- | --- |
+| 1 (`d3a0172`) | `datasets create` returned "Please select a valid license" for `copyright-authors`. No dataset was listed and no job was pushed. The status of the unused slug returned 403. |
+| 2 (`be0b5ed`) | Dataset ID 14304207 became ready and verified at version 1 within the 180 s bound, with private, owner, inventory and hashes all checked. Notebook v8 ran on CPU with no accelerator or internet. The worker logged "Verified 2 mounted input files" at 1.6 s, with the mount at `foxvid-input-<id>`. The push took 30 s and fetch completed 25 s later. The pulled v8 metadata lists `dataset_sources` without `/1`. Cleanup previewed, deleted, and on repeat returned `already_deleted`. After deletion, status returned 403 and `datasets list --mine` did not list the dataset. GPU and TPU quota stayed at 0.00 h used. |
+
+The OAuth login renewed at 14:39 IST was valid for both attempts. The previous login stopped working within about three hours, not 12.
+
 ## Allocation evidence
 
 Read-only review of three completed private Kaggle **script** runs. Worker times cover inventory only.
