@@ -521,6 +521,15 @@ def run_ltx(spec, files, image_path, render_device, text_device, render_dtype, t
         synchronize()
         marks.append(time.perf_counter())
         print(f"LTX step {len(marks)}/{steps} at {marks[-1] - encoded:.1f}s", flush=True)
+        if len(marks) == steps and render_device.type == "cuda":
+            # FP32 VAE decoding of 49 frames ran out of memory beside the resident FP32
+            # transformer and upsampler (FV-014 notebook v11). Neither runs again, and upstream
+            # only reads the transformer's config after this, so park both in host RAM.
+            pipeline.transformer.to("cpu")
+            multiscale.latent_upsampler.to("cpu")
+            torch.cuda.empty_cache()
+            print(f"Freed render GPU for decoding: {torch.cuda.memory_allocated(render_device)} "
+                  "bytes still allocated", flush=True)
         return {}
 
     def check_finite(_module, _inputs, result):
