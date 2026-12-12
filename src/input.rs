@@ -132,7 +132,7 @@ pub(crate) fn create(state: &Path, job: &Job, owner: &str, prepared: &Prepared) 
         staging.join("dataset-metadata.json"),
         serde_json::to_vec_pretty(&json!({
             "id": input["dataset"], "title": title,
-            "licenses": [{"name": "copyright-authors"}],
+            "licenses": [{"name": "unknown"}],
             "description": "Temporary private FoxVid job input. Delete after retrieval.",
         }))?,
     )?;
@@ -253,13 +253,92 @@ fn read(args: &[&str], operation: &str) -> Result<Option<String>> {
     }
 }
 
+/// Read a dataset's status. Absence needs a 404, or a denied read together
+/// with a complete authenticated owner inventory that lacks the exact reference.
+/// Kaggle answers 403 for private slugs that do not exist.
+fn status_or_absence(
+    owner: &str,
+    args: &[&str],
+    operation: &str,
+) -> Result<std::result::Result<String, &'static str>> {
+    match kaggle(args) {
+        Ok(output) => Ok(Ok(output)),
+        Err(e) if needs_login(e.as_ref()) => Err(provider_error(e, operation)),
+        Err(e) => match http_status(e.as_ref()) {
+            Some(404) => Ok(Err("provider_404")),
+            Some(403) if !owner_lists(owner, args[2])? => {
+                Ok(Err("denied_read_and_owner_inventory_absent"))
+            }
+            _ => Err(provider_error(e, operation)),
+        },
+    }
+}
+
+// Same pagination contract as the notebook inventory. Anything malformed is inconclusive.
+fn owner_lists(owner: &str, reference: &str) -> Result<bool> {
+    let incomplete = || {
+        JobError::boxed(
+            "dataset_listing_incomplete",
+            "Kaggle's dataset inventory could not be fully read. Inspect Your Work before retrying.",
+            json!({"owner": owner}),
+        )
+    };
+    let mut cursor = None::<String>;
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let mut args = vec![
+            "datasets",
+            "list",
+            "--mine",
+            "--page-size",
+            "100",
+            "--format",
+            "json(ref)",
+        ];
+        if let Some(token) = &cursor {
+            args.extend(["--page-token", token]);
+        }
+        let output = kaggle(&args).map_err(|e| provider_error(e, "list_owned_datasets"))?;
+        let (token, body) = match output.strip_prefix("Next Page Token = ") {
+            Some(rest) => {
+                let (token, body) = rest.split_once('\n').ok_or_else(&incomplete)?;
+                let token = token.trim().to_owned();
+                if token.is_empty() || !seen.insert(token.clone()) || seen.len() > 1000 {
+                    return Err(incomplete());
+                }
+                (Some(token), body.trim())
+            }
+            None => (None, output.as_str()),
+        };
+        let rows: Vec<Value> = if body == "No datasets found" {
+            Vec::new()
+        } else {
+            serde_json::from_str(body).map_err(|_| incomplete())?
+        };
+        for row in rows {
+            let listed = row["ref"].as_str().ok_or_else(&incomplete)?;
+            if !listed.starts_with(&format!("{owner}/")) {
+                return Err(incomplete());
+            }
+            if listed == reference {
+                return Ok(true);
+            }
+        }
+        cursor = token;
+        if cursor.is_none() {
+            return Ok(false);
+        }
+    }
+}
+
 /// Read the dataset and verify owner, privacy, exact version, inventory and
 /// hashes. A 404 is absence. Any denied read is an error, never absence.
 pub(crate) fn inspect(state: &Path, job: &Job, owner: &str) -> Result<Remote> {
     let input = &job.spec["input"];
     let reference = input["dataset"].as_str().ok_or("Input dataset missing")?;
     let (_, slug) = dataset(input)?;
-    let Some(status) = read(
+    let status = match status_or_absence(
+        owner,
         &[
             "datasets",
             "status",
@@ -268,9 +347,9 @@ pub(crate) fn inspect(state: &Path, job: &Job, owner: &str) -> Result<Remote> {
             "json(status,current_version_number)",
         ],
         "read_input_dataset_status",
-    )?
-    else {
-        return Ok(Remote::Absent("provider_404"));
+    )? {
+        Ok(status) => status,
+        Err(evidence) => return Ok(Remote::Absent(evidence)),
     };
     let status: Value =
         serde_json::from_str(status.lines().last().unwrap_or_default()).map_err(|_| {
@@ -559,14 +638,14 @@ pub(crate) fn cleanup(
             json!({"output": output}),
         ));
     }
-    let evidence = match read(
+    let evidence = match status_or_absence(
+        owner,
         &["datasets", "status", name],
         "verify_input_dataset_deleted",
     ) {
-        Ok(None) => Some("provider_delete_then_404"),
-        Ok(Some(status)) if status.trim() == "deleted" => {
-            Some("provider_delete_then_status_deleted")
-        }
+        Ok(Err("provider_404")) => Some("provider_delete_then_404"),
+        Ok(Err(_)) => Some("provider_delete_then_denied_read_and_owner_inventory_absent"),
+        Ok(Ok(status)) if status.trim() == "deleted" => Some("provider_delete_then_status_deleted"),
         _ => None,
     };
     match evidence {

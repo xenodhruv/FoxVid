@@ -507,8 +507,15 @@ fn image_validation_happens_before_any_provider_call() {
 
 #[test]
 fn private_input_round_trip_verifies_binding_and_cleans_only_its_dataset() {
+    round_trip("input", "provider_delete_then_404");
+    round_trip(
+        "input_absent_403",
+        "provider_delete_then_denied_read_and_owner_inventory_absent",
+    );
+}
+
+fn round_trip(mode: &str, evidence: &str) {
     let fixture = KaggleFixture::new();
-    let mode = "input";
     let source = fixture.0.join("artwork.png");
     synthetic_png(&source, false);
     let original = fs::read(&source).unwrap();
@@ -550,7 +557,7 @@ fn private_input_round_trip_verifies_binding_and_cleans_only_its_dataset() {
     assert!(fixture.0.join("remote/dataset").is_dir());
     let deleted = fixture.call(mode, &["cleanup", job, "--confirm"], true);
     assert_eq!(deleted["status"], "deleted");
-    assert_eq!(deleted["evidence"], "provider_delete_then_404");
+    assert_eq!(deleted["evidence"], evidence);
     assert!(!dir.join("input").exists());
     assert!(dir.join("dataset.json").is_file());
     let again = fixture.call(mode, &["cleanup", job, "--confirm"], true);

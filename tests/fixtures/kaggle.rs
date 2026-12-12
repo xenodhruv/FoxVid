@@ -73,7 +73,8 @@ fn main() {
             let source = PathBuf::from(arg("-p"));
             let meta = fs::read_to_string(source.join("dataset-metadata.json")).unwrap();
             assert!(!args.iter().any(|a| a == "--public" || a == "-u"));
-            assert!(meta.contains("copyright-authors"));
+            // Kaggle rejected "copyright-authors" live with "Please select a valid license".
+            assert!(meta.contains("\"unknown\""), "licence");
             let dataset = remote.join("dataset");
             match mode.as_str() {
                 "input_collision" => {
@@ -107,6 +108,10 @@ fn main() {
                 denied();
             }
             if !remote.join("dataset").is_dir() {
+                // Live Kaggle answers 403 for a private slug that does not exist.
+                if mode == "input_absent_403" {
+                    denied();
+                }
                 not_found();
             }
             if args.iter().any(|a| a == "--format") {
@@ -114,6 +119,18 @@ fn main() {
                 println!("{{\"status\": \"ready\", \"current_version_number\": {version}}}");
             } else {
                 println!("ready");
+            }
+        }
+        ("datasets", "list") => {
+            assert!(args.iter().any(|a| a == "--mine"));
+            assert_eq!(arg("--format"), "json(ref)");
+            let meta = fs::read_to_string(remote.join("dataset.id")).unwrap_or_default();
+            match meta.split("\"id\": \"").nth(1) {
+                Some(rest) if remote.join("dataset").is_dir() => {
+                    let id = rest.split('"').next().unwrap();
+                    println!("[{{\"ref\": \"{id}\"}}]");
+                }
+                _ => println!("No datasets found"),
             }
         }
         ("datasets", "metadata") => {
